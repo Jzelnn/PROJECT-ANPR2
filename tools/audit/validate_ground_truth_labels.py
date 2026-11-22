@@ -39,7 +39,7 @@ def validate_csv(csv_path):
         for row_idx, row in enumerate(reader, start=2): # Header baris 1
             total_rows += 1
             fname = row.get("filename", "").strip()
-            gt = row.get("ground_truth", "").strip()
+            gt = (row.get("ground_truth") or row.get("plat_benar") or "").strip()
             cat = row.get("category", "").strip().lower()
 
             # 1. Cek duplikasi file
