@@ -1,12 +1,13 @@
 @echo off
-title ANPR Parking System Server - Port 5001
+if "%ANPR_PORT%"=="" set ANPR_PORT=5000
+title ANPR Parking System Server - Port %ANPR_PORT%
 color 0A
 echo ========================================================
 echo    MENJALANKAN SERVER ANPR PARKIR (AI & CCTV)...
 echo ========================================================
 echo.
 echo Server sedang memuat model AI (YOLO + Body Type + OCR)...
-echo Browser akan otomatis terbuka ke http://localhost:5001
+echo Browser akan otomatis terbuka ke http://localhost:%ANPR_PORT%
 echo.
 echo Tekan CTRL + C di jendela ini jika ingin mematikan server.
 echo ========================================================
@@ -35,9 +36,21 @@ if exist ".env" (
 if "%ANPR_BIND_HOST%"=="" set ANPR_BIND_HOST=0.0.0.0
 if "%ANPR_COOKIE_SECURE%"=="" set ANPR_COOKIE_SECURE=0
 
-set PYTHON_CMD=python
-if exist "C:\Users\Lenovo\AppData\Local\Programs\Python\Python39\python.exe" (
-    set "PYTHON_CMD=C:\Users\Lenovo\AppData\Local\Programs\Python\Python39\python.exe"
+set "PYTHON_CMD=python"
+if exist "%~dp0venv\Scripts\python.exe" (
+    set "PYTHON_CMD=%~dp0venv\Scripts\python.exe"
+) else if exist "%~dp0.venv\Scripts\python.exe" (
+    set "PYTHON_CMD=%~dp0.venv\Scripts\python.exe"
+) else if exist "%LOCALAPPDATA%\Programs\Python\Python39\python.exe" (
+    set "PYTHON_CMD=%LOCALAPPDATA%\Programs\Python\Python39\python.exe"
+) else if exist "%LOCALAPPDATA%\Programs\Python\Python310\python.exe" (
+    set "PYTHON_CMD=%LOCALAPPDATA%\Programs\Python\Python310\python.exe"
+) else if exist "%LOCALAPPDATA%\Programs\Python\Python311\python.exe" (
+    set "PYTHON_CMD=%LOCALAPPDATA%\Programs\Python\Python311\python.exe"
+) else if exist "%LOCALAPPDATA%\Programs\Python\Python312\python.exe" (
+    set "PYTHON_CMD=%LOCALAPPDATA%\Programs\Python\Python312\python.exe"
+) else if exist "C:\Python39\python.exe" (
+    set "PYTHON_CMD=C:\Python39\python.exe"
 )
 
 if "%ANPR_API_TOKEN%"=="" if not "%ANPR_AUTH_DISABLED%"=="1" (
@@ -47,7 +60,7 @@ if "%ANPR_API_TOKEN%"=="" if not "%ANPR_AUTH_DISABLED%"=="1" (
 )
 
 :: Buka browser otomatis setelah 3 detik
-start "" cmd /c "timeout /t 3 /nobreak >nul && start http://localhost:5001"
+start "" cmd /c "timeout /t 3 /nobreak >nul && start http://localhost:%ANPR_PORT%"
 
 "%PYTHON_CMD%" backend\app.py
 

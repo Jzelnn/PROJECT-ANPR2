@@ -21,6 +21,10 @@ output/logs/*
 output/eval/
 output/parking_history.json
 
+# Local camera configs with sensitive RTSP credentials
+config/*.local.yaml
+config/cameras.local.yaml
+
 # Ground truth lokal berlabel (jangan pernah di-commit ke git; hanya template kosong yang di-commit)
 tools/eval/ground_truth.local.csv
 
@@ -43,3 +47,16 @@ test/scratch/
 # Local scratch & archives
 scratch/
 *.zip
+.matplotlib/
+.paddlex/
+.paddle/
+output/.matplotlib/
+
+# Contact sheets and ground truth labeled data (sensitive plates)
+output/contact_sheet*
+output/contact_sheet_crops/
+output/ground_truth*
+*.local.csv
+output/audit/
+data/plates_test/
+output/*.csv

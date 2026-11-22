@@ -1,0 +1,37 @@
+# ========================================================
+# Konfigurasi Kamera Multi-Gate ANPR Parking System
+# Target Platform: Windows / Ubuntu Mini PC (Debian)
+# ========================================================
+
+gates:
+  IN:
+    name: "Gate Masuk"
+    port: 5000
+    allowed_ips: []
+    # Source dapat berupa:
+    # - RTSP stream: rtsp://${RTSP_USER}:${RTSP_PASS}@192.168.1.101:554/Streaming/Channels/101
+    # - File video pengujian: test/videos/test_car.mp4
+    # - Device webcam: 0
+    source: "test/videos/test_car.mp4"
+    # ROI (Region of Interest) kendaraan: [ymin, xmin, ymax, xmax] relatif (0.0 s/d 1.0)
+    roi: [0.10, 0.15, 0.90, 0.95]
+    fps_limit: 25
+    auto_reconnect: true
+    min_confidence: 0.70
+
+  OUT:
+    name: "Gate Keluar"
+    port: 5001
+    allowed_ips: []
+    source: "test/videos/test_car_out.mp4"
+    roi: [0.10, 0.15, 0.90, 0.95]
+    fps_limit: 25
+    auto_reconnect: true
+    min_confidence: 0.70
+
+settings:
+  dashboard_port: 5050
+  worker_mode: "thread"  # 'thread' (shared-memory thread safety) atau 'process'
+  inference_lock: true
+  compact_plate: true
+  auto_start_all: true
