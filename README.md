@@ -141,7 +141,7 @@ Dokumentasi API lengkap tersedia di `docs/API.md`, `docs/ENDPOINT_MAPPING.md`, `
 
 ## Model AI
 
-Backend memuat **lima** file model (bobot `.pt` tidak di-commit ke Git secara default):
+Backend memuat **lima** file model aktif berikut (sudah disertakan di dalam repository):
 
 | Model | Path Default | Override (Environment Variable) |
 | :--- | :--- | :--- |

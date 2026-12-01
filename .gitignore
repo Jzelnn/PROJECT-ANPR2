@@ -54,9 +54,14 @@ config/cameras.local.yaml
 # Ground truth lokal berlabel (jangan pernah di-commit ke git; hanya template kosong yang di-commit)
 tools/eval/ground_truth.local.csv
 
-# Bobot model (besar). File yang sudah dilacak git tetap dilacak.
+# Bobot model: hanya 5 model aktif produksi yang ikut di-track di git
 models/**/*.pt
 models/**/*.onnx
+!models/vehicle/best.pt
+!models/plate/best.pt
+!models/plate/legacy.pt
+!models/character/best.pt
+!models/body_type/best.pt
 
 # Dataset training & data uji (besar)
 datasets/*/*
