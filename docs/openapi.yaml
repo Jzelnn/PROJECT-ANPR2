@@ -1,0 +1,348 @@
+openapi: 3.0.3
+info:
+  title: ANPR Parkour Engine API
+  description: >-
+    Spesifikasi REST API dan WebSocket untuk Engine Deteksi Plat Nomor Kendaraan
+    (ANPR Parkour) dengan format integrasi ALPR 2.9, arsitektur multi-gerbang,
+    dan batasan latensi ultra-rendah (< 1.5 detik).
+  version: 2.9.0
+  contact:
+    name: Tim Pengembang ANPR Parkour
+servers:
+  - url: http://127.0.0.1:5000
+    description: Gate IN Listener (Port 5000)
+  - url: http://127.0.0.1:5001
+    description: Gate OUT Listener (Port 5001)
+  - url: http://127.0.0.1:5050
+    description: Dashboard UI & Management API (Port 5050)
+
+paths:
+  /get_plate:
+    get:
+      summary: Mendapatkan plat nomor kendaraan aktif (Parkour POS Format)
+      description: >-
+        Dipanggil saat tombol tiket ditekan atau loop sensor aktif.
+        Mengembalikan plat nomor aktif dari background stream (< 50ms)
+        atau menunggu penyelesaian OCR (< 850ms).
+      parameters:
+        - name: stream_url
+          in: query
+          required: false
+          schema:
+            type: string
+          description: URL video atau RTSP khusus untuk pengujian diagnostik.
+      responses:
+        '200':
+          description: Respon format ALPR 2.9 berhasil
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AlprResponse'
+        '403':
+          description: Akses ditolak (IP tidak terdaftar dalam whitelist port gerbang)
+    post:
+      summary: Mendapatkan plat nomor (POST method compatibility)
+      responses:
+        '200':
+          description: Respon format ALPR 2.9 berhasil
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AlprResponse'
+
+  /capture_image:
+    get:
+      summary: Mengambil gambar snapshot dan menjalankan ANPR
+      responses:
+        '200':
+          description: Hasil deteksi plat beserta lokasi berkas gambar
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AlprResponse'
+    post:
+      summary: Mengambil gambar snapshot (POST method compatibility)
+      responses:
+        '200':
+          description: Hasil deteksi plat beserta lokasi berkas gambar
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AlprResponse'
+
+  /get_image:
+    get:
+      summary: Mengambil berkas gambar snapshot JPEG
+      description: >-
+        Menyajikan berkas citra JPEG fisik. Jika parameter path tidak diberikan,
+        otomatis mengembalikan citra yang berpasangan dengan /get_plate terakhir.
+      parameters:
+        - name: path
+          in: query
+          required: false
+          schema:
+            type: string
+          description: Path absolut atau nama berkas citra JPEG.
+      responses:
+        '200':
+          description: Berkas citra JPEG
+          headers:
+            X-ANPR-Missing:
+              schema:
+                type: string
+              description: Bernilai 'true' jika citra asli hilang dan placeholder disajikan
+          content:
+            image/jpeg:
+              schema:
+                type: string
+                format: binary
+        '404':
+          description: Berkas citra tidak ditemukan
+
+  /delete_image:
+    post:
+      summary: Menghapus berkas snapshot citra
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                path:
+                  type: string
+      responses:
+        '200':
+          description: File berhasil dihapus
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  code:
+                    type: integer
+                    example: 200
+                  message:
+                    type: string
+                    example: File berhasil dihapus
+                  path:
+                    type: string
+
+  /api/health:
+    get:
+      summary: Health check sistem dan status runtime gerbang
+      responses:
+        '200':
+          description: Status kesehatan sistem
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/HealthResponse'
+
+  /api/history:
+    get:
+      summary: Mengambil riwayat kendaraan terkonfirmasi
+      parameters:
+        - name: gate_id
+          in: query
+          required: false
+          schema:
+            type: string
+            enum: [IN, OUT]
+      responses:
+        '200':
+          description: Daftar transaksi kendaraan terkonfirmasi
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/HistoryItem'
+
+  /api/live_stream:
+    get:
+      summary: Live streaming video MJPEG
+      responses:
+        '200':
+          description: Stream MJPEG berkelanjutan
+          content:
+            multipart/x-mixed-replace:
+              schema:
+                type: string
+                format: binary
+
+  /api/config/interest_area:
+    get:
+      summary: Mendapatkan koordinat Region of Interest (ROI)
+      responses:
+        '200':
+          description: Koordinat ROI normalisasi
+          content:
+            application/json:
+              schema:
+                type: object
+                properties:
+                  gate_id:
+                    type: string
+                  roi:
+                    type: array
+                    items:
+                      type: number
+                    example: [0.10, 0.15, 0.90, 0.95]
+    post:
+      summary: Memperbarui koordinat ROI
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                gate_id:
+                  type: string
+                  example: IN
+                roi:
+                  type: array
+                  items:
+                    type: number
+                  example: [0.10, 0.15, 0.90, 0.95]
+      responses:
+        '200':
+          description: ROI berhasil diperbarui
+
+components:
+  schemas:
+    PlateItem:
+      type: object
+      properties:
+        color:
+          type: integer
+          example: 0
+        confidence:
+          type: number
+          example: 95.1
+        country:
+          type: string
+          example: ""
+        plate_index:
+          type: integer
+          example: 0
+        source_size:
+          type: array
+          items:
+            type: integer
+          example: [1920, 1080]
+        text:
+          type: string
+          example: "B 902 JRN"
+        vehicle_type:
+          type: integer
+          example: 1
+        vehicle_type_name:
+          type: string
+          example: "car"
+
+    AlprInner:
+      type: object
+      properties:
+        plates:
+          type: array
+          items:
+            $ref: '#/components/schemas/PlateItem'
+
+    AlprDataWrapper:
+      type: object
+      properties:
+        alpr:
+          $ref: '#/components/schemas/AlprInner'
+        description:
+          type: string
+          example: "SUCCESS"
+        name:
+          type: string
+          example: "ALPR 2.9"
+        picture:
+          type: string
+          example: "C:\\Users\\Lenovo\\Documents\\PROJECT ANPR2\\output\\screenshots\\ALPR_IN_20261123_100000_B902JRN.jpg"
+        result:
+          type: integer
+          example: 1
+
+    AlprResponse:
+      type: object
+      properties:
+        data:
+          type: object
+          properties:
+            alpr:
+              type: array
+              items:
+                $ref: '#/components/schemas/AlprDataWrapper'
+            duration:
+              type: integer
+              example: 15
+        response:
+          type: object
+          properties:
+            code:
+              type: integer
+              example: 200
+            message:
+              type: string
+              example: "SUCCESS"
+            version:
+              type: string
+              example: "ALPR 2.9"
+
+    HealthResponse:
+      type: object
+      properties:
+        status:
+          type: string
+          example: "healthy"
+        version:
+          type: string
+          example: "2.9"
+        branch:
+          type: string
+          example: "laptop-multicam"
+        commit:
+          type: string
+          example: "c10f310"
+        device:
+          type: string
+          example: "cpu"
+        cuda_available:
+          type: boolean
+          example: false
+        ocr_engine:
+          type: string
+          example: "paddle"
+
+    HistoryItem:
+      type: object
+      properties:
+        track_id:
+          type: integer
+          example: 1
+        plate:
+          type: string
+          example: "B 902 JRN"
+        confidence:
+          type: number
+          example: 0.95
+        vehicle_type:
+          type: string
+          example: "car"
+        body_style:
+          type: string
+          example: "SUV"
+        time:
+          type: string
+          example: "2026-11-23 10:00:00"
+        gate:
+          type: string
+          example: "IN"
+        image_url:
+          type: string
+          example: "/captures/ALPR_IN_20261123_100000_B902JRN.jpg"

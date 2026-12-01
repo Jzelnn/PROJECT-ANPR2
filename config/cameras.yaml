@@ -7,13 +7,12 @@ gates:
   IN:
     name: "Gate Masuk"
     port: 5000
-    allowed_ips: []
+    allowed_ips: ["*"]
     # Source dapat berupa:
     # - RTSP stream: rtsp://${RTSP_USER}:${RTSP_PASS}@192.168.1.101:554/Streaming/Channels/101
+    # - Device webcam laptop: 0
     # - File video pengujian: test/videos/test_car.mp4
-    # - Device webcam: 0
-    source: "test/videos/test_car.mp4"
-    # ROI (Region of Interest) kendaraan: [ymin, xmin, ymax, xmax] relatif (0.0 s/d 1.0)
+    source: "rtsp://${RTSP_USER_IN:-admin}:${RTSP_PASS_IN:-CHANGE_ME}@192.168.110.64:554/Streaming/Channels/101"
     roi: [0.10, 0.15, 0.90, 0.95]
     fps_limit: 25
     auto_reconnect: true
@@ -22,8 +21,8 @@ gates:
   OUT:
     name: "Gate Keluar"
     port: 5001
-    allowed_ips: []
-    source: "test/videos/test_car_out.mp4"
+    allowed_ips: ["*"]
+    source: "rtsp://${RTSP_USER_OUT:-userserver}:${RTSP_PASS_OUT:-CHANGE_ME}@192.168.110.8:554/Streaming/Channels/101"
     roi: [0.10, 0.15, 0.90, 0.95]
     fps_limit: 25
     auto_reconnect: true
@@ -35,3 +34,18 @@ settings:
   inference_lock: true
   compact_plate: true
   auto_start_all: true
+
+  # Pengaturan Logging Harian (Rolling 10 Hari)
+  logging:
+    enabled: true
+    log_dir: "output/logs"
+    retention_days: 10
+    console_echo: true
+
+  # Housekeeping Snapshot & Data Transaksi
+  housekeeping:
+    enabled: true
+    retention_days: 10
+    auto_delete_hours: 240
+    check_interval_minutes: 30
+    max_disk_mb: 5000

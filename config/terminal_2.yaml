@@ -1,0 +1,129 @@
+# ==============================================================================
+# KONFIGURASI ANPR ENGINE - TERMINAL 2 (GATE KELUAR)
+# Arsitektur: Single Binary Multi-Config
+# ==============================================================================
+# File ini digunakan untuk menjalankan service ANPR Terminal 2 secara mandiri.
+# Cara menjalankan:
+#   python backend/app.py --config config/terminal_2.yaml
+#
+# Petunjuk untuk Tim Integrator / Parkour:
+# 1. Terminal 2 melayani transaksi Gate Keluar pada port HTTP 5001.
+# 2. Seluruh endpoint REST API standar ALPR Kit 2.9 aktif di port ini:
+#    - GET/POST http://<IP_ENGINE>:5001/get_plate    -> Baca plat nomor kendaraan
+#    - GET/POST http://<IP_ENGINE>:5001/get_image    -> Unduh/ambil file foto kendaraan
+#    - POST     http://<IP_ENGINE>:5001/delete_image -> Hapus foto setelah diarsip
+# ==============================================================================
+
+# ------------------------------------------------------------------------------
+# 1. IDENTITAS TERMINAL & PENGATURAN HTTP SERVICE
+# ------------------------------------------------------------------------------
+# ID unik terminal (huruf kapital, tanpa spasi).
+terminal_id: "TERMINAL_2"
+
+# Nama representatif gate/terminal untuk keperluan log dan monitoring.
+name: "Terminal 2 (Gate Keluar)"
+
+# Port HTTP listener REST API untuk Terminal 2.
+# Komputer Kasir / Parkour POS Gate Keluar memanggil endpoint pada port ini.
+port: 5001
+
+# Bind host server (0.0.0.0 = mendengarkan request dari seluruh interface jaringan / LAN).
+host: "0.0.0.0"
+
+# Folder direktori lokal untuk menyimpan file foto snapshot kendaraan hasil deteksi.
+# Snapshot foto akan otomatis tersimpan di folder ini.
+capture_dir: "output/terminal_2"
+
+
+# ------------------------------------------------------------------------------
+# 2. SUMBER KAMERA CCTV (RTSP STREAM & SENSOR)
+# ------------------------------------------------------------------------------
+# URL RTSP Stream Kamera CCTV Gate Keluar.
+# Format: rtsp://<username>:<password>@<ip_camera>:<port_rtsp>/<stream_path>
+# Catatan: Kamera Hikvision IP 192.168.110.8, Main Stream Channel 101.
+# Jika ada karakter khusus (#, $, @), engine sudah dilengkapi auto-encoding.
+source: "rtsp://${RTSP_USER_OUT:-userserver}:${RTSP_PASS_OUT:-CHANGE_ME}@192.168.110.8:554/Streaming/Channels/101"
+
+# Region of Interest (ROI) [ymin, xmin, ymax, xmax] dengan nilai normalisasi 0.0 s/d 1.0.
+# Membatasi area deteksi visual agar fokus pada lajur Gate Keluar dan mengabaikan objek luar.
+roi: [0.10, 0.15, 0.90, 0.95]
+
+# Batas frame rate decoding RTSP untuk menjaga penggunaan CPU tetap hemat dan optimal.
+fps_limit: 25
+
+# Otomatis menyambung ulang stream video jika koneksi CCTV sempat terputus/down.
+auto_reconnect: true
+
+# Ambang batas kepercayaan (confidence) minimum pengenalan plat (0.70 = 70%).
+# Deteksi dengan akurasi di bawah nilai ini akan difilter untuk mencegah false-positive.
+min_confidence: 0.70
+
+
+# ------------------------------------------------------------------------------
+# 3. KEAMANAN & ALLOWLIST IP CLIENT
+# ------------------------------------------------------------------------------
+# Daftar IP yang diizinkan mengakses REST API Terminal 2.
+# - "*"           : Mengizinkan request dari semua IP (rekomendasi tahap komisioning/testing).
+# - "10.20.30.10" : IP Server Parkour Engine.
+# - "127.0.0.1"   : Akses internal localhost engine.
+allowed_ips:
+  - "*"
+  - "10.20.30.10"
+  - "127.0.0.1"
+  - "localhost"
+
+
+# ------------------------------------------------------------------------------
+# 4. PENGATURAN LOGGING & RETENSI BERKALA (ROLLING 10 HARI)
+# ------------------------------------------------------------------------------
+# Menghasilkan berkas log harian (anpr_terminal_2_YYYY-MM-DD.log).
+# Menerapkan rolling window 10 hari: saat hari ke-11 tiba, hari ke-1 dihapus.
+logging:
+  # Mengaktifkan perekaman log harian ke berkas lokal
+  enabled: true
+
+  # Folder penyimpanan berkas log harian
+  log_dir: "output/terminal_2/logs"
+
+  # Rentang retensi rolling log (10 hari). Contoh: 1 - 10 tersimpan, hari ke-11 hari ke-1 dihapus.
+  retention_days: 10
+
+  # Menampilkan log ke layar console / CMD secara langsung (dual-stream)
+  console_echo: true
+
+
+# ------------------------------------------------------------------------------
+# 5. HOUSEKEEPING & MANAJEMEN PENYIMPANAN DISK (AUTO-CLEANER)
+# ------------------------------------------------------------------------------
+# Mekanisme pembersihan otomatis berkas foto snapshot lama & riwayat transaksi di 'output/terminal_2'
+# agar harddisk tidak penuh jika Parkour tidak rutin memanggil /delete_image.
+housekeeping:
+  # Mengaktifkan daemon housekeeping otomatis di background.
+  enabled: true
+
+  # Rentang retensi rolling: 10 hari (240 jam). Hari ke-11 otomatis menghapus hari ke-1.
+  retention_days: 10
+  auto_delete_hours: 240
+
+  # Interval waktu pengecekan dan pembersihan disk berkala (dalam menit).
+  check_interval_minutes: 30
+
+  # Batas maksimum kuota penyimpanan snapshot terminal ini (dalam MegaBytes / MB).
+  max_disk_mb: 5000
+
+
+# ------------------------------------------------------------------------------
+# 6. PENGATURAN RUNTIME INFERENSI & ENGINE
+# ------------------------------------------------------------------------------
+settings:
+  # Mode worker pipeline video stream ('thread' optimal untuk multi-kamera).
+  worker_mode: "thread"
+
+  # Mengaktifkan lock inferensi AI saat pembacaan plat agar thread-safe.
+  inference_lock: true
+
+  # Memformat nomor plat kendaraan menjadi ringkas tanpa spasi ganda (contoh: "B1234XYZ").
+  compact_plate: true
+
+  # Otomatis menjalankan background capture stream kamera saat service booting.
+  auto_start_all: true

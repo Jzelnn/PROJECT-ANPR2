@@ -2,6 +2,7 @@
 __pycache__/
 *.py[cod]
 *$py.class
+.env
 *.env
 .anpr_token
 venv/
@@ -18,8 +19,33 @@ output/results/*
 !output/results/.gitkeep
 output/logs/*
 !output/logs/.gitkeep
+output/terminal_1/*
+!output/terminal_1/logs/
+!output/terminal_1/debug_crops/
+output/terminal_1/logs/*
+!output/terminal_1/logs/.gitkeep
+output/terminal_1/debug_crops/*
+!output/terminal_1/debug_crops/.gitkeep
+output/terminal_2/*
+!output/terminal_2/logs/
+!output/terminal_2/debug_crops/
+output/terminal_2/logs/*
+!output/terminal_2/logs/.gitkeep
+output/terminal_2/debug_crops/*
+!output/terminal_2/debug_crops/.gitkeep
 output/eval/
 output/parking_history.json
+output/arsip_pengujian_raspi/
+
+# Draft dokumentasi & file arsip lokal di output/ (hanya dokumen final terbaru yang di-track)
+output/*.docx
+output/*.xlsx
+output/*.png
+output/*.md
+output/final docs/*
+!output/final docs/Spesifikasi_Teknis_ANPR_Parkour_Lengkap_Rev2_Updated.docx
+*.bak
+~$*
 
 # Local camera configs with sensitive RTSP credentials
 config/*.local.yaml

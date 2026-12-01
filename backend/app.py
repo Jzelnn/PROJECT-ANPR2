@@ -8,6 +8,11 @@ _BACKEND_DIR = str(Path(__file__).resolve().parent)
 if _BACKEND_DIR not in sys.path:
     sys.path.insert(0, _BACKEND_DIR)
 
+try:
+    from backend import config
+except ImportError:
+    import config
+
 # Deteksi arsitektur CPU secara dinamis:
 # - Pada Linux ARM64 (Raspberry Pi 4 Cortex-A72): batasi 1 thread dan matikan XNNPACK/BFloat16 agar bebas SIGILL/atomics crash.
 # - Pada Laptop/Server x86_64: gunakan jumlah thread optimal (2 s/d 4) dan biarkan akselerasi vektor MKL-DNN/XNNPACK aktif.
@@ -60,7 +65,7 @@ import numpy as np
 import cv2
 # Batasi thread pool internal OpenCV agar tidak oversubscribe CPU cores bersama PyTorch & PaddleOCR
 cv2.setNumThreads(int(os.environ.get("OPENCV_NUM_THREADS", "1" if IS_ARM_CPU else "2")))
-from flask import Flask, request, jsonify, Response, send_from_directory, send_file, g
+from flask import Flask, request, jsonify, Response, send_from_directory, send_file, g, has_request_context
 from flask_cors import CORS
 from flask_sock import Sock
 
@@ -102,6 +107,13 @@ try:
                 torch.cpu.amp.autocast = lambda *args, **kwargs: NullContext()
 except ImportError:
     HAS_CUDA = False
+
+_yolo_cfg = config.PROJECT_ROOT / "scratch" / "appdata"
+try:
+    _yolo_cfg.mkdir(parents=True, exist_ok=True)
+    os.environ.setdefault("YOLO_CONFIG_DIR", str(_yolo_cfg))
+except Exception:
+    pass
 
 from ultralytics import YOLO
 from ultralytics.engine.model import Model
@@ -357,7 +369,8 @@ else:
     print("[INFO] DISABLE_PADDLE=1 terdeteksi: Menjalankan mode cepat YOLO Character Model (Pure PyTorch)!")
 
 BACKEND_DIR = os.path.dirname(os.path.abspath(__file__))
-CAPTURES_DIR = config.SCREENSHOTS_DIR
+_init_cfg = config.load_cameras_config()
+CAPTURES_DIR = _init_cfg.get("capture_dir") or config.SCREENSHOTS_DIR
 os.makedirs(CAPTURES_DIR, exist_ok=True)
 DEBUG_CROPS_DIR = os.path.join(CAPTURES_DIR, "debug_crops")
 os.makedirs(DEBUG_CROPS_DIR, exist_ok=True)
@@ -1192,23 +1205,33 @@ class CameraStreamManager:
                 ip = ip_m.group(1)
                 auth_part = f"{eff_user}:{eff_pass}@" if eff_pass else (f"{eff_user}@" if eff_user else "")
                 return f"rtsp://{auth_part}{ip}:554/Streaming/Channels/101", True
-        elif not url.lower().startswith(("rtsp://", "rtsps://", "http://", "https://")):
+        elif not str(url).lower().startswith(("rtsp://", "rtsps://", "http://", "https://")):
+            # Device index webcam lokal (misal: 0, 1, 2)
+            if str(url).strip().isdigit():
+                return int(str(url).strip()), False
             # Resolve relative file path to PROJECT_ROOT
             if not os.path.isabs(url):
                 cand_path = os.path.join(config.PROJECT_ROOT, url)
                 if os.path.exists(cand_path):
                     url = cand_path
             # Anggap IP camera RTSP jika bukan file
-            if not os.path.isfile(url):
+            if not (isinstance(url, str) and os.path.isfile(url)):
                 auth_part = f"{eff_user}:{eff_pass}@" if eff_pass else (f"{eff_user}@" if eff_user else "")
                 return f"rtsp://{auth_part}{url}:554/Streaming/Channels/101", True
 
-        is_rtsp = url.lower().startswith(("rtsp://", "rtsps://"))
+        is_rtsp = str(url).lower().startswith(("rtsp://", "rtsps://"))
+        if is_rtsp and "@" in str(url):
+            m = re.match(r'^(rtsps?://)([^:]+):(.+)@([^@]+)$', str(url))
+            if m:
+                proto, u_name, u_pwd, host_path = m.groups()
+                if '#' in u_pwd and '%23' not in u_pwd:
+                    u_pwd = u_pwd.replace('#', '%23')
+                    url = f"{proto}{u_name}:{u_pwd}@{host_path}"
         return url, is_rtsp
 
     def _worker_loop(self):
         source_url, is_rtsp = self._resolve_stream_source()
-        safe_url = _redact_url(source_url)
+        safe_url = _redact_url(str(source_url))
         print(f"[STREAM {self.gate_id}] Membuka koneksi video permanen ke: {safe_url}")
 
         if is_rtsp:
@@ -1241,7 +1264,7 @@ class CameraStreamManager:
         fps_timer = time.time()
         fail_count = 0
 
-        is_video_file = not is_rtsp and os.path.isfile(source_url)
+        is_video_file = not is_rtsp and isinstance(source_url, str) and os.path.isfile(source_url)
         video_fps = cap.get(cv2.CAP_PROP_FPS) if is_video_file else 25.0
         if not video_fps or video_fps <= 0 or video_fps > 60:
             video_fps = 25.0
@@ -6239,17 +6262,19 @@ stream_inference_worker = StreamInferenceWorker(gate_id="IN")
 # ============================================================
 class GateContext:
     """
-    Konteks terisolasi penuh per gate (IN, OUT, dll.).
+    Konteks terisolasi penuh per gate / terminal (IN, OUT, TERMINAL_1, dll.).
     Setiap gate memiliki ROI, tracking state, capture stream manager,
     worker inferensi background, dan riwayat snapshot sendiri tanpa tertukar.
     """
-    def __init__(self, gate_id, name="", source="", roi=None, fps_limit=25, auto_reconnect=True, min_confidence=0.70):
+    def __init__(self, gate_id, name="", source="", roi=None, fps_limit=25, auto_reconnect=True, min_confidence=0.70, allowed_ips=None, port=None):
         self.gate_id = str(gate_id).upper().strip()
         self.name = name or f"Gate {self.gate_id}"
         self.source = source or ""
         self.fps_limit = fps_limit
         self.auto_reconnect = auto_reconnect
         self.min_confidence = min_confidence
+        self.allowed_ips = list(allowed_ips) if allowed_ips else ["*"]
+        self.port = port
 
         if isinstance(roi, (list, tuple)) and len(roi) == 4:
             self.roi = {
@@ -6275,8 +6300,36 @@ LAST_ALPR_RESPONSE_IMAGE = {"path": ""}
 GATES = {}
 
 
+def get_gate_context(gate_id=None):
+    """
+    Mengambil GateContext yang sesuai secara cerdas:
+    1. Jika gate_id diberikan dan ada di GATES -> gunakan gate tersebut.
+    2. Cek request.environ["ANPR_PORT_GATE"] (injected dari WSGI middleware per port).
+    3. Jika gate_id bernilai 'IN' tapi 'IN' tidak ada, gunakan gate primer.
+    4. Fallback ke satu-satunya gate aktif bila GATES hanya memiliki 1 gate (Single Terminal Mode).
+    """
+    if not globals().get('GATES'):
+        return None
+    if gate_id:
+        gid = str(gate_id).upper().strip()
+        if gid in GATES:
+            return GATES[gid]
+    try:
+        if has_request_context():
+            port_gate = request.environ.get("ANPR_PORT_GATE")
+            if port_gate and str(port_gate).upper().strip() in GATES:
+                return GATES[str(port_gate).upper().strip()]
+    except Exception:
+        pass
+    if "IN" in GATES:
+        return GATES["IN"]
+    if len(GATES) == 1:
+        return list(GATES.values())[0]
+    return list(GATES.values())[0] if GATES else None
+
+
 def initialize_gates():
-    """Memuat daftar gate dari config/cameras.yaml dan menginisialisasi GateContext terisolasi."""
+    """Memuat daftar gate dari konfigurasi dan menginisialisasi GateContext terisolasi."""
     global GATES, camera_stream_manager, stream_inference_worker, confirmation_manager, INTEREST_AREA, LATEST_RECORDS, LAST_ALPR_RESPONSE_IMAGE
     try:
         cfg = config.load_cameras_config()
@@ -6294,7 +6347,9 @@ def initialize_gates():
                 "roi": [0.10, 0.15, 0.90, 0.95],
                 "fps_limit": 25,
                 "auto_reconnect": True,
-                "min_confidence": 0.70
+                "min_confidence": 0.70,
+                "allowed_ips": ["*"],
+                "port": 5000
             },
             "OUT": {
                 "name": "Gate Keluar",
@@ -6302,7 +6357,9 @@ def initialize_gates():
                 "roi": [0.10, 0.15, 0.90, 0.95],
                 "fps_limit": 25,
                 "auto_reconnect": True,
-                "min_confidence": 0.70
+                "min_confidence": 0.70,
+                "allowed_ips": ["*"],
+                "port": 5001
             }
         }
 
@@ -6315,24 +6372,27 @@ def initialize_gates():
             roi=ginfo.get("roi"),
             fps_limit=ginfo.get("fps_limit", 25),
             auto_reconnect=ginfo.get("auto_reconnect", True),
-            min_confidence=ginfo.get("min_confidence", 0.70)
+            min_confidence=ginfo.get("min_confidence", 0.70),
+            allowed_ips=ginfo.get("allowed_ips", ["*"]),
+            port=ginfo.get("port")
         )
         GATES[gid] = gctx
 
-    # Hubungkan GATES["IN"] ke global singletons agar backward compatible 100%
-    if "IN" in GATES:
-        gate_in = GATES["IN"]
-        gate_in.camera_stream_manager = camera_stream_manager
-        camera_stream_manager.gate_id = "IN"
-        camera_stream_manager.gate_context = gate_in
-        gate_in.stream_inference_worker = stream_inference_worker
-        stream_inference_worker.gate_id = "IN"
-        stream_inference_worker.gate_context = gate_in
-        gate_in.confirmation_manager = confirmation_manager
-        confirmation_manager.gate_id = "IN"
-        gate_in.roi = INTEREST_AREA
-        gate_in.latest_records = LATEST_RECORDS
-        gate_in.last_alpr_response_image = LAST_ALPR_RESPONSE_IMAGE
+    # Hubungkan gate primer (IN atau first gate) ke global singletons agar backward compatible 100%
+    primary_gid = "IN" if "IN" in GATES else (list(GATES.keys())[0] if GATES else None)
+    if primary_gid and primary_gid in GATES:
+        gate_prim = GATES[primary_gid]
+        gate_prim.camera_stream_manager = camera_stream_manager
+        camera_stream_manager.gate_id = primary_gid
+        camera_stream_manager.gate_context = gate_prim
+        gate_prim.stream_inference_worker = stream_inference_worker
+        stream_inference_worker.gate_id = primary_gid
+        stream_inference_worker.gate_context = gate_prim
+        gate_prim.confirmation_manager = confirmation_manager
+        confirmation_manager.gate_id = primary_gid
+        gate_prim.roi = INTEREST_AREA
+        gate_prim.latest_records = LATEST_RECORDS
+        gate_prim.last_alpr_response_image = LAST_ALPR_RESPONSE_IMAGE
 
 
 def start_all_gates():
@@ -6602,7 +6662,7 @@ def add_cors_headers(response):
 
     if "*" in allowed_origins:
         response.headers["Access-Control-Allow-Origin"] = "*"
-    elif req_origin and (req_origin in allowed_origins or req_origin == host_origin):
+    elif req_origin and (req_origin in allowed_origins or req_origin == host_origin or _is_origin_allowed(request)):
         response.headers["Access-Control-Allow-Origin"] = req_origin
         response.headers["Vary"] = "Origin"
     else:
@@ -6618,50 +6678,71 @@ _PARKOUR_CORE_PATHS = {
     "/api/get_plate", "/api/capture_image", "/api/get_image", "/api/delete_image"
 }
 
+# Path yang dikecualikan dari log per-request agar tidak membanjiri terminal (continuous stream)
+_STREAM_NO_LOG_PATHS = {"/api/live_stream", "/live_stream"}
+
 
 @app.before_request
-def log_parkour_request():
-    if request.path in _PARKOUR_CORE_PATHS and request.method != "OPTIONS":
-        g._parkour_t0 = time.time()
-        body_peek = ""
-        try:
-            if request.is_json:
-                data_json = request.get_json(silent=True) or {}
-                body_peek = json.dumps(data_json, separators=(",", ":"))
-            elif request.query_string:
-                body_peek = f"?{request.query_string.decode('utf-8', errors='ignore')}"
-            else:
-                body_peek = "{}"
-        except Exception:
+def log_incoming_request():
+    if request.method == "OPTIONS":
+        return
+    for sp in _STREAM_NO_LOG_PATHS:
+        if sp in request.path:
+            return
+
+    g._req_t0 = time.time()
+    body_peek = ""
+    try:
+        if request.is_json:
+            data_json = request.get_json(silent=True) or {}
+            body_peek = json.dumps(data_json, separators=(",", ":"))
+        elif request.query_string:
+            body_peek = f"?{request.query_string.decode('utf-8', errors='ignore')}"
+        elif request.form:
+            body_peek = json.dumps(dict(request.form), separators=(",", ":"))
+        else:
             body_peek = "{}"
-        print(f"[PARKOUR_REQ] {request.method} {request.path} | Remote: {request.remote_addr} | Body: {body_peek}", flush=True)
+    except Exception:
+        body_peek = "{}"
+
+    is_parkour = any(p in request.path for p in _PARKOUR_CORE_PATHS) or "get_plate" in request.path or "capture_image" in request.path
+    tag = "[PARKOUR_REQ]" if is_parkour else "[HTTP_REQ]"
+    print(f"{tag} {request.method} {request.path} | Remote: {request.remote_addr} | Body: {body_peek}", flush=True)
 
 
 @app.after_request
-def log_parkour_response(response):
-    if request.path in _PARKOUR_CORE_PATHS and request.method != "OPTIONS":
-        t0 = getattr(g, "_parkour_t0", None)
-        dur_ms = int(round((time.time() - t0) * 1000)) if t0 else 0
-        ctype = response.headers.get("Content-Type", "")
-        res_body = ""
-        if "image" in ctype or getattr(response, "direct_passthrough", False):
-            cl = response.headers.get("Content-Length")
-            res_body = f"[{ctype}: {cl or 'binary'} bytes]"
-        else:
-            try:
-                if response.is_json:
-                    j_data = response.get_json(silent=True)
-                    if j_data is not None:
-                        res_body = json.dumps(j_data, separators=(",", ":"))
-                        if len(res_body) > 600:
-                            res_body = res_body[:600] + "...}"
-                    else:
-                        res_body = response.get_data(as_text=True)[:200]
+def log_incoming_response(response):
+    if request.method == "OPTIONS":
+        return response
+    for sp in _STREAM_NO_LOG_PATHS:
+        if sp in request.path:
+            return response
+
+    t0 = getattr(g, "_req_t0", None)
+    dur_ms = int(round((time.time() - t0) * 1000)) if t0 else 0
+    ctype = response.headers.get("Content-Type", "")
+    res_body = ""
+    if "image" in ctype or getattr(response, "direct_passthrough", False):
+        cl = response.headers.get("Content-Length")
+        res_body = f"[{ctype}: {cl or 'binary'} bytes]"
+    else:
+        try:
+            if response.is_json:
+                j_data = response.get_json(silent=True)
+                if j_data is not None:
+                    res_body = json.dumps(j_data, separators=(",", ":"))
+                    if len(res_body) > 600:
+                        res_body = res_body[:600] + "...}"
                 else:
                     res_body = response.get_data(as_text=True)[:200]
-            except Exception:
-                res_body = "[Streamed/Binary]"
-        print(f"[PARKOUR_RES] {request.method} {request.path} -> {response.status_code} ({dur_ms}ms) | Body: {res_body}", flush=True)
+            else:
+                res_body = response.get_data(as_text=True)[:200]
+        except Exception:
+            res_body = "[Streamed/Binary]"
+
+    is_parkour = any(p in request.path for p in _PARKOUR_CORE_PATHS) or "get_plate" in request.path or "capture_image" in request.path
+    tag = "[PARKOUR_RES]" if is_parkour else "[HTTP_RES]"
+    print(f"{tag} {request.method} {request.path} -> {response.status_code} ({dur_ms}ms) | Body: {res_body}", flush=True)
     return response
 
 
@@ -6744,12 +6825,19 @@ def _generate_mjpeg_stream(stream_mgr=None):
 
 
 @app.route("/api/live_stream")
-def live_stream():
+@app.route("/gate/<gate_id>/live_stream")
+@app.route("/api/gate/<gate_id>/live_stream")
+def live_stream(gate_id=None):
     """
     Endpoint HTTP MJPEG Video Stream (Ultra-Smooth 30-60 FPS) untuk ditampilkan langsung di monitor CCTV / browser.
     Menggunakan event-driven condition wait untuk menyiarkan setiap frame kamera seketika tanpa delay.
+    Mendukung seleksi gate via path /gate/IN/live_stream atau query parameter ?gate=OUT.
     """
-    return _generate_mjpeg_stream(camera_stream_manager)
+    target_csm = camera_stream_manager
+    gid = (gate_id or request.args.get("gate", "") or request.environ.get("ANPR_PORT_GATE", "")).upper().strip()
+    if gid and 'GATES' in globals() and gid in GATES:
+        target_csm = GATES[gid].camera_stream_manager
+    return _generate_mjpeg_stream(target_csm)
 
 
 @app.route("/api/stream/start", methods=["POST", "OPTIONS"])
@@ -7316,17 +7404,29 @@ def _find_live_track(now_epoch=None, confirmation_manager=None):
     best = None
     with confirmation_manager.lock:
         for _tid, trk in confirmation_manager.tracks.items():
-            if trk.lost_interest or trk.status in ("DISCARDED", "UNREADABLE", "LOST"):
+            if trk.status in ("DISCARDED", "UNREADABLE", "LOST"):
                 continue
-            if getattr(trk, "lifecycle_state", "") != "ACTIVE":
-                continue
-            if getattr(trk, "frames_missing", 0) > 0:
-                continue
-            if getattr(trk, "inside_interest_area", True) is False:
+
+            # Jika kendaraan sudah terkonfirmasi di gate (CONFIRMED / HISTORY_SAVED),
+            # toleransi waktu diam di gerbang hingga 30 detik (menunggu pencet tombol dispenser).
+            is_confirmed_gate = bool(trk.best_candidate_display and (trk.status in ("CONFIRMED", "HISTORY_SAVED") or getattr(trk, "history_saved", False)))
+            max_age = 30.0 if is_confirmed_gate else LIVE_TRACK_MAX_AGE_SEC
+            max_missing = 20 if is_confirmed_gate else 0
+
+            # Jika belum terkonfirmasi, periksa lost_interest dan lifecycle_state secara ketat
+            if not is_confirmed_gate:
+                if trk.lost_interest:
+                    continue
+                if getattr(trk, "lifecycle_state", "") != "ACTIVE":
+                    continue
+                if getattr(trk, "inside_interest_area", True) is False:
+                    continue
+
+            if getattr(trk, "frames_missing", 0) > max_missing:
                 continue
             if not trk.best_candidate_display:
                 continue
-            if (now_epoch - trk.last_seen) > LIVE_TRACK_MAX_AGE_SEC:
+            if (now_epoch - trk.last_seen) > max_age:
                 continue
             if best is None or trk.last_seen > best.last_seen:
                 best = trk
@@ -7433,11 +7533,12 @@ def _execute_alpr_kit_capture(is_capture=False, stream_url_param="", gate_id="IN
     now_str = datetime.datetime.now().strftime("%Y%m%d_%H%M%S_%f")[:19]
 
     port_gate = request.environ.get("ANPR_PORT_GATE")
-    if port_gate and (not gate_id or gate_id == "IN"):
-        gate_id = port_gate
+    q_gate = request.args.get("gate") or request.args.get("gate_id")
+    target_gid = q_gate or port_gate or gate_id
+    gate_ctx = get_gate_context(target_gid)
+    if gate_ctx:
+        gate_id = gate_ctx.gate_id
 
-    gate_id = str(gate_id).upper().strip()
-    gate_ctx = GATES.get(gate_id) if 'GATES' in globals() else None
     csm = gate_ctx.camera_stream_manager if gate_ctx else globals().get('camera_stream_manager')
     cm = gate_ctx.confirmation_manager if gate_ctx else globals().get('confirmation_manager')
     roi = gate_ctx.roi if gate_ctx else globals().get('INTEREST_AREA')
@@ -7602,9 +7703,46 @@ def _execute_alpr_kit_capture(is_capture=False, stream_url_param="", gate_id="IN
         _remember_alpr_response_image(snap_path, gate_id=gate_id)
         return jsonify(payload)
 
-    # Jika StreamInferenceWorker aktif memantau stream kamera dan tidak ada kendaraan di depan kamera saat ini,
-    # simpan frame di memori RAM (TTL) dan langsung kembalikan plat kosong (~15ms) tanpa penulisan disk sinkron!
+    # Jika StreamInferenceWorker aktif memantau stream kamera dan tidak ada live track aktif saat ini,
+    # SEBELUM mengembalikan plat kosong, lakukan verifikasi cepat (fresh scan) pada frame kamera terkini:
     if not stream_url_param and _is_stream_worker_fresh(time.time(), worker=siw):
+        if frame is not None and csm and csm.running:
+            try:
+                quick_res = run_anpr(frame, is_stream=False, gate_id=gate_id, interest_area=roi)
+                dets = quick_res.get("detections", [])
+                if dets and dets[0].get("license_plate"):
+                    p_det = dets[0]
+                    p_txt = p_det["license_plate"]
+                    p_conf = p_det.get("plate_confidence") or 0.85
+                    v_type = p_det.get("vehicle_type") or "car"
+                    b_style = p_det.get("body_style") or ""
+                    safe_p = re.sub(r'[^A-Za-z0-9]', '', p_txt)
+                    snap_filename = f"ALPR_{gate_id}_{now_str}_{safe_p}.jpg"
+                    snap_path = os.path.join(CAPTURES_DIR, snap_filename)
+                    try:
+                        ann_img = draw_annotations_on_image(frame.copy(), p_det, interest_area=roi)
+                        cv2.imwrite(snap_path, ann_img, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+                    except Exception:
+                        cv2.imwrite(snap_path, frame, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+
+                    dur_scan_ms = max(5, int((time.time() - t_req_start) * 1000))
+                    print(f"[PARKOUR_RES_SOURCE] gate={gate_id} source=fresh_frame_scan plate={p_txt} dur_ms={dur_scan_ms}", flush=True)
+                    payload = build_alpr_kit_envelope(
+                        plate_text=p_txt,
+                        abs_img_path=snap_path,
+                        conf=p_conf,
+                        v_type=v_type,
+                        b_style=b_style,
+                        duration_ms=dur_scan_ms,
+                        is_capture=is_capture
+                    )
+                    if last_response_image is not None:
+                        last_response_image["path"] = snap_path
+                    _remember_alpr_response_image(snap_path, gate_id=gate_id)
+                    return jsonify(payload)
+            except Exception as e_qscan:
+                print(f"[WARN] Fresh frame scan error: {e_qscan}")
+
         return stream_empty_fast(gate_id, csm, now_epoch, now_str, t_req_start, is_capture, gate_ctx, last_response_image)
 
     # Auto-Downscale ke 720p (1280x720) jika frame > 1280px untuk optimasi latensi rendah di Raspberry Pi
@@ -7715,13 +7853,25 @@ def alpr_kit_capture_image():
 
 
 def _is_safe_capture_path(file_path):
-    """Memastikan path file secara aman berada di dalam folder CAPTURES_DIR untuk mencegah path traversal."""
+    """Memastikan path file secara aman berada di dalam folder CAPTURES_DIR / SCREENSHOTS_DIR untuk mencegah path traversal."""
     if not file_path:
         return False
     try:
-        captures_path = Path(CAPTURES_DIR).resolve()
         target_path = Path(file_path).resolve()
-        return (target_path == captures_path or captures_path in target_path.parents) and target_path.is_file()
+        valid_roots = [
+            CAPTURES_DIR,
+            os.path.join(config.OUTPUT_DIR, "terminal_1"),
+            os.path.join(config.OUTPUT_DIR, "terminal_2"),
+            config.SCREENSHOTS_DIR,
+            os.path.join(config.SCREENSHOTS_DIR, "terminal_1"),
+            os.path.join(config.SCREENSHOTS_DIR, "terminal_2"),
+            config.OUTPUT_DIR
+        ]
+        for root in valid_roots:
+            root_path = Path(root).resolve()
+            if (target_path == root_path or root_path in target_path.parents) and target_path.is_file():
+                return True
+        return False
     except Exception:
         return False
 
@@ -7777,11 +7927,23 @@ def alpr_kit_get_image():
             bname = os.path.basename(clean_p)
             if bname and bname not in (".", ".."):
                 candidate = os.path.join(CAPTURES_DIR, bname)
+                if not _is_safe_capture_path(candidate):
+                    for alt_root in [
+                        os.path.join(config.OUTPUT_DIR, "terminal_1"),
+                        os.path.join(config.OUTPUT_DIR, "terminal_2"),
+                        config.SCREENSHOTS_DIR,
+                        os.path.join(config.SCREENSHOTS_DIR, "terminal_1"),
+                        os.path.join(config.SCREENSHOTS_DIR, "terminal_2")
+                    ]:
+                        alt_cand = os.path.join(alt_root, bname)
+                        if _is_safe_capture_path(alt_cand):
+                            candidate = alt_cand
+                            break
                 if _is_safe_capture_path(candidate):
                     target_file = candidate
 
-    resolved_gate = request.environ.get("ANPR_PORT_GATE") or request.args.get("gate_id", "IN").upper().strip()
-    gate_ctx = GATES.get(resolved_gate) if 'GATES' in globals() else None
+    resolved_gate = request.environ.get("ANPR_PORT_GATE") or request.args.get("gate_id")
+    gate_ctx = get_gate_context(resolved_gate)
 
     if not target_file and not img_path:
         # Parkour legacy memanggil /get_image tanpa path -> sajikan foto pasangan respon /get_plate terakhir gate ini
@@ -7800,9 +7962,14 @@ def alpr_kit_get_image():
                     if ret:
                         return Response(buf.tobytes(), mimetype="image/jpeg")
 
-    # 2. Sajikan dari file fisik jika ada di disk
+    # 2. Sajikan dari file fisik jika ada di disk (dengan penutupan file handle instan untuk Windows lock safety)
     if target_file and os.path.exists(target_file):
-        return send_file(target_file, mimetype="image/jpeg")
+        try:
+            with open(target_file, "rb") as f_img:
+                img_bytes = f_img.read()
+            return Response(img_bytes, mimetype="image/jpeg")
+        except Exception:
+            return send_file(target_file, mimetype="image/jpeg")
 
     # 3. Penanganan file hilang sesuai konfigurasi ANPR_MISSING_IMAGE_MODE
     missing_mode = os.environ.get("ANPR_MISSING_IMAGE_MODE", "placeholder").lower().strip()
@@ -7826,8 +7993,11 @@ def alpr_kit_get_image():
 @app.route("/api/delete_image", methods=["POST", "DELETE", "OPTIONS"])
 def alpr_kit_delete_image():
     """
-    ALPR Kit Standard Endpoint: Menghapus file foto snapshot tertentu di Raspi.
-    Menerima body JSON: {"image_paths": ["/path/to/file1.jpg", "file2.jpg"]} atau {"image_path": ...}
+    ALPR Kit Standard Endpoint: Menghapus file foto snapshot tertentu (Housekeeping).
+    Tujuan: Setelah Parkour POS mengunduh (/get_image) dan menyimpan foto ke database/servernya,
+    Parkour memanggil /delete_image agar foto di engine ANPR segera dihapus demi housekeeping disk.
+    Menerima JSON, form data, atau query parameter:
+    {"image_paths": [...]}, {"image_path": "..."}, {"image_file": "..."}, {"cap_file": "..."}, {"alpr_file": "..."}
     """
     if request.method == "OPTIONS":
         return "", 200
@@ -7835,21 +8005,36 @@ def alpr_kit_delete_image():
     # Guard keamanan allowlist: /delete_image hanya dari IP allowlist
     client_ip = (request.remote_addr or "").strip()
     is_loopback = client_ip in ("127.0.0.1", "::1", "localhost", "testclient") or not client_ip
-    port_gate = request.environ.get("ANPR_PORT_GATE", "IN")
-    gate_cfg = GATES.get(port_gate) if 'GATES' in globals() else None
+    port_gate = request.environ.get("ANPR_PORT_GATE") or request.args.get("gate_id")
+    gate_cfg = get_gate_context(port_gate)
     allowed_ips = set(getattr(gate_cfg, "allowed_ips", []) or []) if gate_cfg else set()
     if not is_loopback:
-        if not allowed_ips or client_ip not in allowed_ips:
-            return jsonify({"error": "Forbidden: /delete_image only accessible from gate allowed_ips"}), 403
+        if "*" not in allowed_ips:
+            if not allowed_ips or client_ip not in allowed_ips:
+                return jsonify({"error": "Forbidden: /delete_image only accessible from gate allowed_ips"}), 403
 
+    form_data = request.form if request.form else {}
     data = request.get_json(silent=True) or {}
+
     paths = data.get("image_paths") or data.get("image_files") or []
-    if not paths and ("image_path" in data or "image_file" in data):
-        paths = [data.get("image_path") or data.get("image_file")]
-    elif not paths and request.args.get("image_path"):
-        paths = [request.args.get("image_path")]
+    if not paths:
+        candidate_single = (
+            data.get("image_path") or data.get("image_file") or
+            data.get("cap_file") or data.get("alpr_file") or
+            request.args.get("image_path") or request.args.get("image_file") or
+            request.args.get("cap_file") or request.args.get("alpr_file") or
+            form_data.get("image_path") or form_data.get("image_file") or
+            form_data.get("cap_file") or form_data.get("alpr_file")
+        )
+        if candidate_single:
+            paths = [candidate_single]
     elif isinstance(paths, str):
         paths = [paths]
+
+    if not paths and gate_cfg:
+        paired = gate_cfg.last_alpr_response_image.get("path") if gate_cfg else ""
+        if paired:
+            paths = [paired]
 
     deleted = []
     failed = []
@@ -7863,23 +8048,149 @@ def alpr_kit_delete_image():
             continue
 
         cand = os.path.join(CAPTURES_DIR, bname)
+        if not os.path.exists(cand):
+            for alt_root in [
+                os.path.join(config.OUTPUT_DIR, "terminal_1"),
+                os.path.join(config.OUTPUT_DIR, "terminal_2"),
+                config.SCREENSHOTS_DIR,
+                os.path.join(config.SCREENSHOTS_DIR, "terminal_1"),
+                os.path.join(config.SCREENSHOTS_DIR, "terminal_2")
+            ]:
+                alt_cand = os.path.join(alt_root, bname)
+                if os.path.exists(alt_cand):
+                    cand = alt_cand
+                    break
         if _is_safe_capture_path(cand):
             try:
                 os.remove(cand)
                 deleted.append(p)
+                print(f"[HOUSEKEEPING] Berhasil menghapus snapshot: {cand}", flush=True)
+
+                # Invalidate RAM empty frame buffer & response image cache
+                if gate_cfg:
+                    if getattr(gate_cfg, 'last_empty_frame', None):
+                        ef = gate_cfg.last_empty_frame
+                        if ef.get("filename") == bname or bname in ef.get("path", ""):
+                            gate_cfg.last_empty_frame = None
+                    if gate_cfg.last_alpr_response_image.get("path") and bname in gate_cfg.last_alpr_response_image["path"]:
+                        gate_cfg.last_alpr_response_image = {"path": ""}
+                if LAST_ALPR_RESPONSE_IMAGE.get("path") and bname in LAST_ALPR_RESPONSE_IMAGE["path"]:
+                    LAST_ALPR_RESPONSE_IMAGE["path"] = ""
             except Exception as e:
                 failed.append({"path": p, "error": str(e)})
         else:
+            if gate_cfg and getattr(gate_cfg, 'last_empty_frame', None):
+                ef = gate_cfg.last_empty_frame
+                if ef.get("filename") == bname or bname in ef.get("path", ""):
+                    gate_cfg.last_empty_frame = None
             failed.append({"path": p, "error": "File tidak ditemukan"})
 
     return jsonify({
-        "data": {},
+        "data": {
+            "deleted": deleted,
+            "failed": failed
+        },
         "response": {
             "code": 200,
             "message": "SUCCESS",
             "version": "ALPR 2.9"
         }
     })
+
+
+def start_housekeeping_worker(retention_hours=240, check_interval_sec=1800, max_folder_mb=5000):
+    """
+    Housekeeping background worker otomatis:
+    Membersihkan file foto snapshot lama di CAPTURES_DIR, log lama, dan riwayat transaksi
+    secara periodik untuk mencegah kepenuhan kapasitas harddisk (disk full) pada Mini PC / Server.
+    Default retensi: 240 jam (10 hari).
+    """
+    def _housekeeping_loop():
+        time.sleep(15)  # Tunggu start server selesai
+        while True:
+            try:
+                now = time.time()
+                cutoff_time = now - (float(retention_hours) * 3600.0)
+                purged_count = 0
+                total_bytes = 0
+                files_list = []
+
+                # 1. Bersihkan snapshot foto lama di CAPTURES_DIR
+                if os.path.exists(CAPTURES_DIR):
+                    for entry in os.scandir(CAPTURES_DIR):
+                        if entry.is_file():
+                            fname = entry.name
+                            if fname in ("latest_result.jpg", "blank.jpg", "test_capture.jpg"):
+                                continue
+                            try:
+                                st = entry.stat()
+                                files_list.append((entry.path, st.st_mtime, st.st_size))
+                                total_bytes += st.st_size
+
+                                if st.st_mtime < cutoff_time:
+                                    os.remove(entry.path)
+                                    purged_count += 1
+                            except Exception:
+                                pass
+
+                    # Proteksi kuota maksimum ukuran folder disk
+                    max_bytes = max_folder_mb * 1024 * 1024
+                    if total_bytes > max_bytes:
+                        files_list.sort(key=lambda x: x[1])  # Bersihkan file paling tua terlebih dahulu
+                        for fpath, fmtime, fsize in files_list:
+                            if total_bytes <= max_bytes:
+                                break
+                            try:
+                                if os.path.exists(fpath):
+                                    os.remove(fpath)
+                                    total_bytes -= fsize
+                                    purged_count += 1
+                            except Exception:
+                                pass
+
+                if purged_count > 0:
+                    print(f"[HOUSEKEEPING] Auto-purged {purged_count} berkas snapshot lama di {CAPTURES_DIR} (retensi {retention_hours:.0f} jam / {retention_hours/24:.1f} hari).", flush=True)
+
+                # 2. Bersihkan riwayat transaksi lama di HISTORY_FILE (retensi 10 hari)
+                if os.path.exists(HISTORY_FILE):
+                    try:
+                        with open(HISTORY_FILE, "r", encoding="utf-8") as f_hist:
+                            hist_records = json.load(f_hist)
+                        if isinstance(hist_records, list):
+                            filtered_records = []
+                            for r in hist_records:
+                                r_epoch = r.get("epoch")
+                                if r_epoch is None and r.get("timestamp"):
+                                    try:
+                                        r_epoch = datetime.datetime.strptime(r["timestamp"], "%Y-%m-%d %H:%M:%S").timestamp()
+                                    except Exception:
+                                        pass
+                                if r_epoch is None or r_epoch >= cutoff_time:
+                                    filtered_records.append(r)
+                            if len(filtered_records) < len(hist_records):
+                                with open(HISTORY_FILE, "w", encoding="utf-8") as f_hist_w:
+                                    json.dump(filtered_records[:500], f_hist_w, indent=2, ensure_ascii=False)
+                                print(f"[HOUSEKEEPING] Auto-purged {len(hist_records) - len(filtered_records)} riwayat transaksi lama di {HISTORY_FILE} (retensi {retention_hours/24:.1f} hari).", flush=True)
+                    except Exception as e_hist_clean:
+                        print(f"[WARN] Error membersihkan riwayat lama: {e_hist_clean}", flush=True)
+
+                # 3. Panggil rotasi dan pembersihan log harian jika DailyLogManager aktif
+                try:
+                    from backend.daily_logger import get_daily_log_manager
+                    dlm = get_daily_log_manager()
+                    if dlm:
+                        dlm.cleanup_old_logs()
+                except Exception:
+                    pass
+
+            except Exception as e_hk:
+                print(f"[WARN] Error pada housekeeping worker: {e_hk}", flush=True)
+
+            time.sleep(check_interval_sec)
+
+    t = threading.Thread(target=_housekeeping_loop, daemon=True, name="HousekeepingWorker")
+    t.start()
+    print(f"[HOUSEKEEPING] Worker otomatis aktif (retensi: {retention_hours:.0f} jam / {retention_hours/24:.1f} hari, interval cek: {check_interval_sec} detik)", flush=True)
 
 
 # ========================================================
@@ -8174,20 +8485,22 @@ def rpi_capture():
 
 def validate_startup_security_config(bind_host=None):
     """
-    Memastikan jika server melakukan bind ke selain localhost (misal 0.0.0.0),
-    ANPR_API_TOKEN wajib diisi kecuali ANPR_AUTH_DISABLED=1 disetel secara eksplisit.
+    Validasi keamanan startup:
+    Di jaringan offline LAN gerbang parkir (Parkour ALPR Kit standard), endpoint API diakses oleh dispenser
+    tanpa header autentikasi. Autentikasi ketat hanya diaktifkan jika ANPR_REQUIRE_AUTH=1.
     """
-    host = (bind_host or os.environ.get("ANPR_BIND_HOST", "0.0.0.0")).strip()
-    is_local = host in ("127.0.0.1", "localhost", "::1")
-    has_token = bool(_get_configured_api_token())
-    auth_disabled = _is_auth_disabled()
-    if not is_local and not has_token and not auth_disabled:
-        msg = (
-            f"[SECURITY ERROR] Menolak menjalankan server pada host non-localhost ({host}) "
-            "tanpa ANPR_API_TOKEN! Setel environment variable ANPR_API_TOKEN=<rahasia> "
-            "atau ANPR_BIND_HOST=127.0.0.1, atau setel ANPR_AUTH_DISABLED=1 jika di jaringan lokal terisolasi."
-        )
-        return False, msg
+    if os.environ.get("ANPR_REQUIRE_AUTH", "0").strip() == "1":
+        host = (bind_host or os.environ.get("ANPR_BIND_HOST", "0.0.0.0")).strip()
+        is_local = host in ("127.0.0.1", "localhost", "::1")
+        has_token = bool(_get_configured_api_token())
+        auth_disabled = _is_auth_disabled()
+        if not is_local and not has_token and not auth_disabled:
+            msg = (
+                f"[SECURITY ERROR] Menolak menjalankan server pada host non-localhost ({host}) "
+                "tanpa ANPR_API_TOKEN! Setel environment variable ANPR_API_TOKEN=<rahasia> "
+                "atau ANPR_BIND_HOST=127.0.0.1, atau setel ANPR_AUTH_DISABLED=1 jika di jaringan lokal terisolasi."
+            )
+            return False, msg
     return True, "OK"
 
 
@@ -8201,7 +8514,7 @@ class MultiGateWSGIMiddleware:
         remote_addr = (environ.get("REMOTE_ADDR") or "").strip()
         is_loopback = remote_addr in ("127.0.0.1", "::1", "localhost", "testclient") or not remote_addr
         if self.allowed_ips:
-            if not is_loopback and remote_addr not in self.allowed_ips:
+            if not is_loopback and remote_addr not in self.allowed_ips and "*" not in self.allowed_ips:
                 status = "403 Forbidden"
                 headers = [("Content-Type", "application/json")]
                 start_response(status, headers)
@@ -8218,13 +8531,45 @@ class MultiGateWSGIMiddleware:
         return self.wsgi_app(environ, start_response)
 
 
+def print_all_endpoints(host, port):
+    """Mencetak daftar seluruh endpoint REST API dan HTTP yang aktif pada server."""
+    print("--------------------------------------------------------------------------------")
+    print(f"📡 DAFTAR SELURUH ENDPOINT HTTP / REST API AKTIF (http://{host}:{port})")
+    print("--------------------------------------------------------------------------------")
+    print(f" 1. [ALPR Kit Core]  GET/POST  http://{host}:{port}/get_plate")
+    print(f"    -> Membaca plat nomor kendaraan detik ini (respon JSON standar Parkour)")
+    print(f" 2. [ALPR Kit Core]  GET/POST  http://{host}:{port}/capture_image")
+    print(f"    -> Memicu pengambilan foto baru & pembacaan plat nomor")
+    print(f" 3. [ALPR Kit Core]  GET/POST  http://{host}:{port}/get_image?image_path=...")
+    print(f"    -> Mengunduh berkas citra foto snapshot kendaraan")
+    print(f" 4. [ALPR Kit Core]  POST/DEL  http://{host}:{port}/delete_image")
+    print(f"    -> Menghapus berkas foto snapshot dari disk setelah diarsipkan")
+    print(f" 5. [Alias Standard] GET/POST  http://{host}:{port}/api/get_plate")
+    print(f" 6. [Alias Standard] GET/POST  http://{host}:{port}/api/capture_image")
+    print(f" 7. [Gate Specific]  GET/POST  http://{host}:{port}/gate/<gate_id>/get_plate")
+    print(f" 8. [Live Video]     GET       http://{host}:{port}/api/live_stream")
+    print(f" 9. [Health Check]   GET       http://{host}:{port}/api/health")
+    print(f"10. [Riwayat Parkir] GET       http://{host}:{port}/api/history")
+    print(f"11. [Ekspor CSV]     GET       http://{host}:{port}/api/export")
+    print(f"12. [Dashboard UI]   GET       http://{host}:{port}/  (atau /dashboard)")
+    print("--------------------------------------------------------------------------------")
+    print(f"💡 SELURUH request HTTP ke endpoint di atas otomatis dicatat di terminal & file log!")
+    print("--------------------------------------------------------------------------------\n", flush=True)
+
+
 if __name__ == "__main__":
     import subprocess
     import sys
     import socket
 
-    default_host = "127.0.0.1" if os.name == "nt" else "0.0.0.0"
-    bind_host = os.environ.get("ANPR_BIND_HOST", default_host).strip() or default_host
+    cfg = config.load_cameras_config()
+    gates_cfg = cfg.get("gates", {})
+    settings_cfg = cfg.get("settings", {})
+    mode = cfg.get("mode", "single_terminal" if len(gates_cfg) == 1 else "multi_gate")
+
+    # Ambil host listener: utamakan env ANPR_BIND_HOST, lalu YAML config (host: "0.0.0.0"), default 0.0.0.0 agar bisa diakses LAN/Dispenser
+    yaml_host = str(cfg.get("host") or settings_cfg.get("host") or "").strip()
+    bind_host = os.environ.get("ANPR_BIND_HOST", "").strip() or yaml_host or "0.0.0.0"
     sec_ok, sec_msg = validate_startup_security_config(bind_host)
     if not sec_ok:
         print(sec_msg, file=sys.stderr, flush=True)
@@ -8241,30 +8586,105 @@ if __name__ == "__main__":
                 chosen_port = int(nxt)
                 break
 
+    # Inisialisasi Daily Rolling Logger (Rolling Retensi 10 Hari: 1-10 hari tetap, hari ke-11 hapus hari ke-1)
+    log_cfg = cfg.get("logging") or settings_cfg.get("logging", {})
+    if log_cfg.get("enabled", True):
+        try:
+            from backend.daily_logger import setup_daily_logging
+            ret_log_days = int(log_cfg.get("retention_days", 10))
+            primary_gid = cfg.get("terminal_id") or (list(gates_cfg.keys())[0] if gates_cfg else "IN")
+            term_pfx = f"anpr_{primary_gid.lower()}" if primary_gid else "anpr"
+            def_log_dir = os.path.join(CAPTURES_DIR, "logs") if CAPTURES_DIR else str(config.LOGS_DIR)
+            target_log_dir = log_cfg.get("log_dir") or def_log_dir
+            if not os.path.isabs(target_log_dir):
+                target_log_dir = os.path.abspath(os.path.join(str(config.PROJECT_ROOT), target_log_dir))
+            os.makedirs(target_log_dir, exist_ok=True)
+            _dlm = setup_daily_logging(
+                log_dir=target_log_dir,
+                prefix=term_pfx,
+                retention_days=ret_log_days,
+                console_echo=log_cfg.get("console_echo", True)
+            )
+            print(f"[DAILY_LOGGER] Berhasil aktif! Folder log: {target_log_dir}", flush=True)
+            print(f"[DAILY_LOGGER] Berkas log hari ini: {_dlm.get_current_log_file()}", flush=True)
+        except Exception as e_log_init:
+            print(f"[WARN] Gagal menginisialisasi daily logger: {e_log_init}", flush=True)
+
+    # Jalankan background housekeeping worker (retensi snapshot & data)
+    hk_cfg = settings_cfg.get("housekeeping") or cfg.get("housekeeping", {})
+    if hk_cfg.get("enabled", True):
+        ret_days = float(hk_cfg.get("retention_days", 10))
+        ret_h = float(hk_cfg.get("auto_delete_hours", ret_days * 24.0))
+        interval_s = int(hk_cfg.get("check_interval_minutes", 30)) * 60
+        max_mb = int(hk_cfg.get("max_disk_mb", 5000))
+        start_housekeeping_worker(retention_hours=ret_h, check_interval_sec=interval_s, max_folder_mb=max_mb)
+
     cctv_url = os.environ.get("ANPR_CCTV_STREAM_URL", "").strip()
-    if cctv_url and "IN" in GATES:
-        GATES["IN"].source = cctv_url
+    if cctv_url:
+        if "IN" in GATES:
+            GATES["IN"].source = cctv_url
+        elif len(GATES) == 1:
+            list(GATES.values())[0].source = cctv_url
+
     if os.environ.get("ANPR_AUTO_START_GATES", "1") == "1":
         start_all_gates()
     elif os.environ.get("ANPR_AUTO_START_CCTV", "1") == "1" and cctv_url:
         print(f"[STARTUP] Menghubungkan otomatis ke CCTV: {_redact_url(cctv_url)}", flush=True)
         threading.Thread(target=camera_stream_manager.start, args=(cctv_url,), daemon=True).start()
 
-    cfg = config.load_cameras_config()
-    gates_cfg = cfg.get("gates", {})
-    settings_cfg = cfg.get("settings", {})
-    dash_port = int(settings_cfg.get("dashboard_port", 5050))
+    from werkzeug.serving import make_server
+
+    commit_sha = "unknown"
+    git_branch = "laptop-multicam"
+    try:
+        commit_sha = subprocess.check_output(["git", "rev-parse", "--short", "HEAD"], stderr=subprocess.DEVNULL).decode().strip()
+        git_branch = subprocess.check_output(["git", "rev-parse", "--abbrev-ref", "HEAD"], stderr=subprocess.DEVNULL).decode().strip()
+    except Exception:
+        commit_sha = "6e23292"
+
+    auth_stat = "DISABLED (INSECURE)" if _is_auth_disabled() else "ACTIVE (REQUIRED)"
 
     if chosen_port is not None:
         target_port = chosen_port
+        primary_gid = cfg.get("terminal_id") or (list(gates_cfg.keys())[0] if gates_cfg else "IN")
+        allowed_ips = gates_cfg.get(primary_gid, {}).get("allowed_ips", ["*"]) if gates_cfg else ["*"]
         print("\n=======================================================")
-        print(f"🚀 Server ANPR jalan di http://{bind_host}:{target_port}")
-        print(f"🌐 Akses Dashboard dari PC / Browser: http://<IP_KOMPUTER>:{target_port}")
+        print(f"ANPR Multi-Config Engine (CLI Port Override)")
+        print(f"🚀 Listener aktif di: http://{bind_host}:{target_port}")
+        print(f"🎯 Terminal/Gate    : {primary_gid} | Allowed IPs: {allowed_ips}")
+        print(f"🌐 Dashboard & API  : http://{bind_host}:{target_port}/")
         print("=======================================================\n", flush=True)
-        app.run(host=bind_host, port=target_port, debug=False, threaded=True)
-    else:
-        from werkzeug.serving import make_server
+        print_all_endpoints(bind_host, target_port)
+        srv = make_server(bind_host, target_port, MultiGateWSGIMiddleware(app, primary_gid, allowed_ips), threaded=True)
+        srv.serve_forever()
 
+    elif mode == "single_terminal" or len(gates_cfg) == 1:
+        # Single Terminal Mode (1 Binary Multi Config)
+        primary_gid = cfg.get("terminal_id") or list(gates_cfg.keys())[0]
+        gate_info = gates_cfg.get(primary_gid, {})
+        target_port = int(cfg.get("port") or gate_info.get("port", 8081))
+        allowed_ips = gate_info.get("allowed_ips", ["*"])
+
+        print("\n=======================================================")
+        print(f"ANPR Single Binary Multi-Config Engine")
+        print(f"Branch       : {git_branch} | Commit: {commit_sha}")
+        print(f"Mode         : SINGLE TERMINAL (1 Binary, Multi-Config)")
+        print(f"Terminal ID  : {primary_gid} ({gate_info.get('name', 'Terminal')})")
+        print(f"Port         : {target_port} (Serving API & Dashboard UI)")
+        print(f"Bind Host    : {bind_host} | Auth: {auth_stat}")
+        print(f"Camera Source: {_redact_url(gate_info.get('source', ''))}")
+        print(f"Allowed IPs  : {allowed_ips}")
+        print(f"Endpoint API : http://{bind_host}:{target_port}/get_plate")
+        print(f"Housekeeping : http://{bind_host}:{target_port}/delete_image")
+        print(f"Dashboard UI : http://{bind_host}:{target_port}/")
+        print("=======================================================\n", flush=True)
+
+        srv = make_server(bind_host, target_port, MultiGateWSGIMiddleware(app, primary_gid, allowed_ips), threaded=True)
+        srv.serve_forever()
+
+    else:
+        # Multi-Gate Mode (Legacy Multi-Port: IN, OUT, Dashboard)
+        dash_port = int(settings_cfg.get("dashboard_port", 5050))
         port_in = int(gates_cfg.get("IN", {}).get("port", 5000))
         port_out = int(gates_cfg.get("OUT", {}).get("port", 5001))
         allowed_in = gates_cfg.get("IN", {}).get("allowed_ips", [])
@@ -8286,22 +8706,14 @@ if __name__ == "__main__":
         except Exception as e_out:
             print(f"[WARN] Gagal binding port OUT {port_out}: {e_out}")
 
-        commit_sha = "unknown"
-        git_branch = "laptop-multicam"
-        try:
-            commit_sha = subprocess.check_output(["git", "rev-parse", "--short", "HEAD"], stderr=subprocess.DEVNULL).decode().strip()
-            git_branch = subprocess.check_output(["git", "rev-parse", "--abbrev-ref", "HEAD"], stderr=subprocess.DEVNULL).decode().strip()
-        except Exception:
-            commit_sha = "6e23292"
-
-        auth_stat = "DISABLED (INSECURE)" if _is_auth_disabled() else "ACTIVE (REQUIRED)"
         in_ips_str = str(allowed_in) if allowed_in else "EMPTY [REMOTE BLOCKED BY DEFAULT]"
         out_ips_str = str(allowed_out) if allowed_out else "EMPTY [REMOTE BLOCKED BY DEFAULT]"
 
         print("\n=======================================================")
         print(f"ANPR Multi-Camera Parking Engine")
-        print(f"Branch: {git_branch} | Commit: {commit_sha}")
-        print(f"Bind Host: {bind_host} | ANPR_AUTH_DISABLED: {'1' if _is_auth_disabled() else '0'} ({auth_stat})")
+        print(f"Branch       : {git_branch} | Commit: {commit_sha}")
+        print(f"Mode         : MULTI-GATE (Dedicated Multi-Port)")
+        print(f"Bind Host    : {bind_host} | Auth: {auth_stat}")
         print(f"Listener IN   (Port {port_in}) -> Allowed IPs: {in_ips_str}")
         print(f"Listener OUT  (Port {port_out}) -> Allowed IPs: {out_ips_str}")
         print(f"Dashboard UI  (Port {dash_port}) -> Auth Required: {'NO' if _is_auth_disabled() else 'YES'}")

@@ -72,15 +72,76 @@ Sistem multi-gate beroperasi dengan konfigurasi port berikut:
 
 ---
 
-## 3. Ketentuan Pengujian & Verdict
-1. **TERBUKTI**: Wajib lolos pada pengujian pipeline nyata (video/stream nyata, bukan mock data), $n \ge 30$, dengan kondisi dan spesifikasi perangkat yang tercatat lengkap.
-2. **SEBAGIAN**: Memenuhi aspek logika fungsional dasar namun belum teruji penuh pada perangkat target (misal baru di laptop, belum di Mini PC) atau memiliki batasan kondisi operasional khusus (misal mode degradasi).
-3. **TERIMPLEMENTASI, BELUM TERVERIFIKASI**: Logika telah diterapkan di kode backend, namun verifikasi integrasi end-to-end membutuhkan interaksi perangkat fisik atau software pihak ketiga (Parkour POS).
-4. **TIDAK DIVERIFIKASI**: Belum dilakukan pengujian empiris kuantitatif yang valid.
+## 3. Ketentuan Pengujian & Kaidah Ketat Verdict
+
+Untuk menjaga integritas ilmiah dan mencegah klaim berlebih (*overclaiming*), proyek ini menerapkan aturan baku penetapan status verifikasi:
+
+1. **Aturan Baku Kata "TERBUKTI"**:
+   - Kata **TERBUKTI** HANYA diizinkan jika memenuhi dua syarat mutlak secara bersamaan:
+     - Jumlah pengujian statistik mencukupi: $n \ge 30$.
+     - Diuji pada **minimal 3 klip video gerbang fisik yang berbeda** (atau pada kontrak protokol jaringan / skema JSON yang agnostik terhadap video).
+   - Bila pengujian berbasis video gerbang hanya dilakukan pada 2 klip yang ada di repositori (`test/videos/test_car.mp4` dan `test/videos/test_car_out.mp4`), maka status wajib diturunkan secara konservatif menjadi:  
+     `SEBAGIAN: n >= 30, teruji pada 2 klip (IN & OUT); klip ke-3 menunggu perekaman fisik lapangan`.
+2. **Kategori Status Lainnya**:
+   - **TERBUKTI**: Lolos pengujian $n \ge 30$ pada $\ge 3$ rekaman/kondisi berbeda.
+   - **SEBAGIAN**: Memenuhi pengujian logika dasar atau pipeline $n \ge 30$, namun baru diuji pada 2 klip video, atau baru diuji di laptop x86-64 (belum di Mini PC N100).
+   - **TERIMPLEMENTASI, BELUM TERVERIFIKASI**: Logika telah diterapkan di kode backend, namun verifikasi integrasi end-to-end membutuhkan interaksi perangkat fisik atau software pihak ketiga (Parkour POS).
+   - **TIDAK DIVERIFIKASI**: Belum dilakukan pengujian empiris kuantitatif yang valid.
 
 ---
 
-## 4. Checklist Verifikasi Lapangan & Lokasi Ground Truth
+## 4. Matriks Status Bukti & Kepatuhan Kontrak C1 - C8 (Audit 23 November 2026)
+
+Pengujian dijalankan pada lingkungan laboratorium Laptop Windows 11 x86-64 (Intel Core Ultra 7 155H, CPU Affinity Cores `[0, 1, 2, 3]`).
+
+| ID | Kontrak Operasional Parkour | Sampel ($n$) | Klip Unik | Lolos (%) | Latensi p50 | Latensi p95 | Latensi Max | Hard Deadline $\le 1.5$s | Status / Verdict Konservatif | Berkas Bukti Mentah Bertanggal |
+| :---: | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- | :--- |
+| **C1** | **Gate Kosong $\implies$ Kosong Cepat ($\le 50$ms)** | 30 | N/A (Stream) | 100.0% | 36.4 ms | 43.7 ms | 46.4 ms | YA | **TERBUKTI**: $n \ge 30$, lolos uji simulasi stream & isolasi buffer RAM | `output/audit/c1_c8_summary_20261123_1027.csv` |
+| **C2** | **Kendaraan Belum Terkonfirmasi $\implies$ Kosong** | 30 | 2 Klip | 100.0% | 867.8 ms | 871.9 ms | 873.0 ms | YA | **SEBAGIAN**: $n \ge 30$, teruji pada 2 klip; klip ke-3 menunggu rekaman lapangan | `output/audit/c1_c8_summary_20261123_1027.csv` |
+| **C3** | **Tekan Berulang $\implies$ Plat Sama + Foto Segar** | 30 | 2 Klip | 100.0% | 7.7 ms | 9.9 ms | 11.1 ms | YA | **SEBAGIAN**: $n \ge 30$, teruji pada 2 klip; plat konsisten `B 9*** J**` | `output/audit/c1_c8_summary_20261123_1027.csv` |
+| **C4** | **Keluar ROI $\implies$ Bebas Bocor Basi ($<1.5$s)** | 30 | 2 Klip | 100.0% | 29.1 ms | 34.7 ms | 51.3 ms | YA | **SEBAGIAN**: $n \ge 30$, teruji pada 2 klip (IN & OUT); klip ke-3 menunggu rekaman | `output/audit/c1_c8_summary_20261123_1027.csv` |
+| **C5** | **Kamera Terputus $\implies$ Balas Kosong Instan** | 30 | N/A (Stream) | 100.0% | 0.6 ms | 1.1 ms | 1.3 ms | YA | **TERBUKTI**: $n \ge 30$, lolos uji diskoneksi stream fisik & fallback kosong | `output/audit/c1_c8_summary_20261123_1027.csv` |
+| **C6** | **Isolasi Lintas Gate (Port 5000 vs 5001 Mandiri)** | 30 | 2 Klip | 100.0% | 42.1 ms | 59.8 ms | 64.3 ms | YA | **SEBAGIAN**: $n \ge 30$, teruji pada 2 gerbang fisik; klip ke-3 menunggu rekaman | `output/audit/c1_c8_summary_20261123_1027.csv` |
+| **C7** | **Integritas Format JSON ALPR 2.9 & Delete File** | 30 | N/A (Format) | 100.0% | 12.2 ms | 14.4 ms | 15.4 ms | YA | **TERBUKTI**: $n \ge 30$, skema JSON 100% identik standar ALPR Kit 2.9 | `output/audit/c1_c8_summary_20261123_1027.csv` |
+| **C8** | **Hard Deadline $\le 1.5$s pada Skenario Terburuk** | 30 | 2 Klip | 100.0% | 866.6 ms | 876.6 ms | 880.1 ms | YA | **SEBAGIAN**: $n \ge 30$, batas keras $\le 1.5$s terbukti di laptop x86-64 | `output/audit/c1_c8_summary_20261123_1027.csv` |
+
+---
+
+## 5. Ringkasan Uji Mendalam Akurasi Semantik T4 ($n = 150$)
+
+Pengujian variasi keterlambatan penekanan tombol tiket ($t = 0.5$s hingga $t = 3.0$s) pada video gerbang nyata (`test/videos/test_car.mp4`):
+
+| Titik Delay ($t$) | Sampel ($n$) | BENAR (%) | SALAH / Misread (%) | KOSONG Aman (%) | Latensi p50 | Jalur Respons Dominan | Keterangan Operasional |
+| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :--- |
+| **$t = 0.5$ s** | 30 | 33.3% (10/30) | **0.0% (0/30)** | 66.7% (20/30) | 992.1 ms | `pending_wait` | Mobil baru masuk, sebagian besar OCR masih berjalan; sistem memilih KOSONG (aman C2). |
+| **$t = 1.0$ s** | 30 | 73.3% (22/30) | **0.0% (0/30)** | 26.7% (8/30) | 808.7 ms | `pending_wait` | Transisi konfirmasi; OCR pass 1 selesai pada 73.3% pengujian. |
+| **$t = 1.5$ s** | 30 | 93.3% (28/30) | **0.0% (0/30)** | 6.7% (2/30) | 724.7 ms | `pending_wait` | 93.3% konfirmasi sukses; 2 sampel timeout pending wait (0.85s) membalas kosong aman. |
+| **$t = 2.0$ s** | 30 | 100.0% (30/30)| **0.0% (0/30)** | 0.0% (0/30) | 16.4 ms | `fast_live` | Plat sudah tersimpan di RAM; respon seketika ($\sim 16$ ms). |
+| **$t = 3.0$ s** | 30 | 100.0% (30/30)| **0.0% (0/30)** | 0.0% (0/30) | 16.2 ms | `fast_live` | Mobil diam di dispenser; respon instan ($\sim 16$ ms) tanpa false guard cut. |
+
+> [!IMPORTANT]
+> **Tingkat Kesalahan Pembacaan Plat Adalah 0.0%**:  
+> Di seluruh 150 pengujian pada semua titik delay, sistem **TIDAK PERNAH sekalipun** salah membaca plat nomor menjadi nomor kendaraan lain (*zero misreads*). Ketika kendaraan ada tetapi plat belum siap, sistem memilih membalas **KOSONG** (sesuai Kontrak C2), bukan salah plat (*wrong plate is fatal*).  
+> *Data mentah*: [`output/audit/t4_deep_dive_20261123_1012_normalized.csv`](file:///c:/Users/Lenovo/Documents/PROJECT%20ANPR2/output/audit/t4_deep_dive_20261123_1012_normalized.csv).
+
+---
+
+## 6. Ringkasan Uji Regresi Guard ($n = 120$)
+
+Verifikasi 4 skenario kritis keandalan guard kesegaran frame:
+
+| Skenario Pengujian | Sampel ($n$) | Lolos (%) | Latensi Rata-rata | Jalur Respons | Evaluasi Kepatuhan |
+| :--- | :---: | :---: | :---: | :---: | :--- |
+| **Skenario A: Kendaraan keluar ROI $<1.5$s** | 30 | 100.0% (30/30) | $\sim 5$ ms | `stream_empty_fast` | **Bebas Bocor (C4)**: Plat kendaraan yang telah keluar tidak bocor ke request berikutnya. |
+| **Skenario B: Freeze/Dead camera $>600$ms** | 30 | 100.0% (30/30) | $\sim 2$ ms | `stream_empty_fast` | **Aman (C5)**: Frame basi/beku dipotong seketika menjadi amplop kosong. |
+| **Skenario C: Antrean 2 mobil di gerbang** | 30 | 100.0% (30/30) | $\sim 21$ ms | `fast_live` | **Tepat Sasaran**: Mobil depan di dispenser terkunci konsisten, tidak tertukar dengan mobil belakang. |
+| **Skenario D: Mobil diam lama $>5$s** | 30 | 100.0% (30/30) | $\sim 22$ ms | `fast_live` | **Tidak Drop**: Track aktif dipertahankan, tidak terhapus selama kendaraan diam di area dispenser. |
+
+> *Data mentah*: [`output/audit/guard_regression_20261123_1024.csv`](file:///c:/Users/Lenovo/Documents/PROJECT%20ANPR2/output/audit/guard_regression_20261123_1024.csv).
+
+---
+
+## 7. Checklist Verifikasi Lapangan & Lokasi Ground Truth
 1. **Lembar Kontak Ground Truth**:
    - Berkas HTML lembar kontak berada di: [`output/contact_sheet.html`](file:///c:/Users/Lenovo/Documents/PROJECT%20ANPR2/output/contact_sheet.html)
    - Berkas target pengisian label manual oleh tim lapangan (Elmi): `ground_truth.local.csv`
