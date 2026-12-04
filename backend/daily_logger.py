@@ -256,25 +256,47 @@ class DailyLogManager:
 
 
 class _TeeStream:
-    """Stream wrapper yang menggandakan output ke stream asli dan ke DailyLogManager."""
+    """Stream wrapper yang menggandakan output ke stream asli dan ke DailyLogManager dengan stempel waktu otomatis."""
+
+    _TS_RE = re.compile(r"^\s*\[(?:\d{4}-\d{2}-\d{2}\s+)?\d{2}:\d{2}:\d{2}\]")
 
     def __init__(self, original_stream, log_manager, is_err=False):
         self.original_stream = original_stream
         self.log_manager = log_manager
         self.is_err = is_err
+        self._at_line_start = True
+
+    def _add_timestamps(self, data):
+        if not data:
+            return data
+        ts_prefix = f"[{datetime.datetime.now().strftime('%Y-%m-%d %H:%M:%S')}] "
+        out_parts = []
+        for chunk in data.splitlines(True):
+            if self._at_line_start:
+                stripped = chunk.strip()
+                if stripped and not self._TS_RE.match(chunk):
+                    out_parts.append(ts_prefix + chunk)
+                else:
+                    out_parts.append(chunk)
+            else:
+                out_parts.append(chunk)
+            self._at_line_start = chunk.endswith("\n") or chunk.endswith("\r")
+        return "".join(out_parts)
 
     def write(self, data):
+        stamped = self._add_timestamps(data)
+
         # 1. Tampilkan ke console asli
         if self.log_manager.console_echo and self.original_stream:
             try:
-                self.original_stream.write(data)
+                self.original_stream.write(stamped)
                 self.original_stream.flush()
             except Exception:
                 pass
 
         # 2. Simpan ke berkas log harian
         try:
-            self.log_manager.write(data)
+            self.log_manager.write(stamped)
         except Exception:
             pass
 

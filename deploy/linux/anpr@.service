@@ -1,0 +1,49 @@
+[Unit]
+Description=ANPR Parking Engine Service (%i)
+Documentation=file://__APP_DIR__/deploy/README_DEPLOY.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=__RUN_USER__
+WorkingDirectory=__APP_DIR__
+
+# Muat kredensial lokal (.env) jika tersedia (tanda '-' agar tidak gagal bila file tidak ada)
+EnvironmentFile=-__APP_DIR__/.env
+
+# Konfigurasi runtime produksi (Set-and-Forget 24/7)
+Environment="PYTHONUNBUFFERED=1"
+Environment="ANPR_BIND_HOST=0.0.0.0"
+Environment="ANPR_AUTH_DISABLED=1"
+Environment="ANPR_LOG_VERBOSE=0"
+Environment="ANPR_ADAPTIVE_IDLE=1"
+Environment="ANPR_IDLE_POLL_SEC=0.50"
+Environment="ANPR_STREAM_FRAME_SKIP=2"
+Environment="ANPR_TORCH_THREADS=2"
+Environment="OPENCV_NUM_THREADS=1"
+# Ubah ke 384 jika berjalan di CPU rendah / Raspberry Pi 4
+Environment="ANPR_IMG_SIZE=640"
+Environment="ANPR_VEHICLE_STREAM_IMGSZ=640"
+
+# Menjalankan 1 binary dengan file konfigurasi sesuai nama instance (%i):
+# Contoh: anpr@terminal_1 -> config/terminal_1.yaml | anpr@cameras -> config/cameras.yaml
+ExecStart=__PYTHON_BIN__ __APP_DIR__/backend/app.py --config __APP_DIR__/config/%i.yaml
+
+# Auto-Respawn: otomatis hidup kembali dalam 5 detik jika proses crash / berhenti tak terduga
+Restart=always
+RestartSec=5
+StartLimitIntervalSec=300
+StartLimitBurst=10
+
+# Penghentian aman agar koneksi RTSP dan berkas log ditutup rapi
+KillSignal=SIGTERM
+TimeoutStopSec=15
+
+# Output console masuk ke systemd journal (log harian rolling 10 hari tetap dicatat oleh daily_logger.py)
+StandardOutput=journal
+StandardError=journal
+SyslogIdentifier=anpr-%i
+
+[Install]
+WantedBy=multi-user.target

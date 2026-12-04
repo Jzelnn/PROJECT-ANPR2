@@ -449,6 +449,16 @@ def body_infer_imgsz():
         return 192
 
 
+def is_verbose_log():
+    """Mode Clean Production Log (default False / 0). Set ANPR_LOG_VERBOSE=1 untuk log debug per-frame."""
+    return os.environ.get("ANPR_LOG_VERBOSE", "0").strip() == "1"
+
+
+def adaptive_idle_enabled():
+    """Adaptive Idle / Motion-Gated CPU Saver (default True / 1). Set ANPR_ADAPTIVE_IDLE=0 untuk menonaktifkan."""
+    return os.environ.get("ANPR_ADAPTIVE_IDLE", "1").strip() != "0"
+
+
 def build_perf_breakdown(yolo_ms, plate_ms, track_ms, body_ms, ocr_ms, total_ms, fps, yolo_infer_ms=0.0, yolo_lock_wait_ms=0.0):
     """
     Skema latensi. Key lama dipertahankan:
@@ -1097,6 +1107,9 @@ def _redact_url(url_str):
     return re.sub(r'([a-zA-Z0-9+.-]+://[^:/\s@]+:)([^@\s]+)(@)', r'\1***\3', url_str)
 
 
+RTSP_FFMPEG_CAPTURE_OPTIONS = "rtsp_transport;tcp|fflags;nobuffer|flags;low_delay|stimeout;5000000|rw_timeout;5000000"
+
+
 class CameraStreamManager:
     def __init__(self, gate_id="IN"):
         self.gate_id = gate_id
@@ -1111,7 +1124,8 @@ class CameraStreamManager:
         self.username = ""
         self.password = ""
         self.latest_frame = None       # Full-res (1080p) numpy array untuk ANPR AI
-        self.latest_jpeg = None        # Compressed JPEG untuk live stream ultra-smooth
+        self.latest_jpeg = None        # Lazy on-demand JPEG untuk live stream web dashboard
+        self._latest_jpeg_frame_id = -1
         self.latest_frame_time = None  # Timestamp when latest frame was captured
         self.fps = 0.0
         self.status = "disconnected"   # "disconnected", "connecting", "connected", "error"
@@ -1154,6 +1168,7 @@ class CameraStreamManager:
             self.cap = None
         self.latest_frame = None
         self.latest_jpeg = None
+        self._latest_jpeg_frame_id = -1
         self.latest_frame_time = None
         old_thread = self.thread
         self.thread = None
@@ -1172,8 +1187,33 @@ class CameraStreamManager:
             return self.latest_frame.copy() if self.latest_frame is not None else None
 
     def get_latest_jpeg(self):
+        """Lazy on-demand JPEG encoding: hanya resize & encode saat browser membuka Dashboard (hemat ~15-25% CPU)."""
         with self.lock:
-            return self.latest_jpeg
+            if self.latest_jpeg is not None and self._latest_jpeg_frame_id == self.frame_id:
+                return self.latest_jpeg
+            frame = self.latest_frame
+            fid = self.frame_id
+        if frame is None:
+            return None
+        try:
+            h, w = frame.shape[:2]
+            if w > 960:
+                target_w = 960
+                target_h = int(h * (target_w / float(w)))
+                small_frame = cv2.resize(frame, (target_w, target_h), interpolation=cv2.INTER_LINEAR)
+            else:
+                small_frame = frame
+            ret_j, jpeg_buf = cv2.imencode('.jpg', small_frame, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
+            if not ret_j:
+                return None
+            jpeg_bytes = jpeg_buf.tobytes()
+            with self.lock:
+                if self.frame_id == fid:
+                    self.latest_jpeg = jpeg_bytes
+                    self._latest_jpeg_frame_id = fid
+            return jpeg_bytes
+        except Exception:
+            return None
 
     def get_status(self):
         with self.lock:
@@ -1234,25 +1274,55 @@ class CameraStreamManager:
         safe_url = _redact_url(str(source_url))
         print(f"[STREAM {self.gate_id}] Membuka koneksi video permanen ke: {safe_url}")
 
-        if is_rtsp:
-            os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = "rtsp_transport;tcp"
-            cap = cv2.VideoCapture(source_url, cv2.CAP_FFMPEG)
-        else:
-            cap = cv2.VideoCapture(source_url)
+        def _open_capture():
+            if is_rtsp:
+                os.environ["OPENCV_FFMPEG_CAPTURE_OPTIONS"] = RTSP_FFMPEG_CAPTURE_OPTIONS
+                c = cv2.VideoCapture(source_url, cv2.CAP_FFMPEG)
+            else:
+                c = cv2.VideoCapture(source_url)
+            try:
+                c.set(cv2.CAP_PROP_BUFFERSIZE, 1)
+            except Exception:
+                pass
+            return c
 
-        try:
-            cap.set(cv2.CAP_PROP_BUFFERSIZE, 1)
-        except Exception:
-            pass
+        def _sleep_interruptible(sec):
+            deadline = time.time() + sec
+            while self.running and time.time() < deadline:
+                time.sleep(min(0.2, max(0.0, deadline - time.time())))
+
+        cap = _open_capture()
 
         if not cap.isOpened():
-            with self.lock:
-                self.cap = None
-                self.status = "error"
-                self.error_msg = f"Gagal membuka koneksi ke: {safe_url}"
-                self.running = False
-            print(f"[STREAM ERROR {self.gate_id}] {self.error_msg}")
-            return
+            if is_rtsp:
+                with self.lock:
+                    self.cap = None
+                    self.status = "reconnecting"
+                    self.error_msg = f"Menunggu koneksi kamera: {safe_url}"
+                print(f"[STREAM WARN {self.gate_id}] Koneksi awal gagal ke {safe_url}, mencoba reconnect otomatis setiap 2 detik...")
+                while self.running and not cap.isOpened():
+                    try:
+                        cap.release()
+                    except Exception:
+                        pass
+                    _sleep_interruptible(2.0)
+                    if not self.running:
+                        return
+                    cap = _open_capture()
+                if not self.running:
+                    try:
+                        cap.release()
+                    except Exception:
+                        pass
+                    return
+            else:
+                with self.lock:
+                    self.cap = None
+                    self.status = "error"
+                    self.error_msg = f"Gagal membuka koneksi ke: {safe_url}"
+                    self.running = False
+                print(f"[STREAM ERROR {self.gate_id}] {self.error_msg}")
+                return
 
         with self.lock:
             self.cap = cap
@@ -1263,15 +1333,85 @@ class CameraStreamManager:
         frame_count = 0
         fps_timer = time.time()
         fail_count = 0
+        raw_grab_idx = 0
+        last_ok_frame_ts = time.time()
+        prev_loop_tick = time.time()
+        sleep_jump_sec = 8.0
+        stall_timeout_sec = 6.0
+
+        def _reconnect_stream(reason_msg):
+            nonlocal cap, fail_count, raw_grab_idx, last_ok_frame_ts, prev_loop_tick
+            print(f"[STREAM WARN {self.gate_id}] {reason_msg}")
+            with self.lock:
+                self.status = "reconnecting"
+                self.cap = None
+            try:
+                cap.release()
+            except Exception:
+                pass
+            _sleep_interruptible(1.0)
+            if not self.running:
+                return False
+            new_cap = _open_capture()
+            cap = new_cap
+            with self.lock:
+                self.cap = cap if cap.isOpened() else None
+                if cap.isOpened():
+                    self.status = "connected"
+                    self.error_msg = ""
+            if cap.isOpened():
+                print(f"[STREAM {self.gate_id}] Reconnect berhasil! Stream aktif kembali.")
+            fail_count = 0
+            raw_grab_idx = 0
+            now_rec = time.time()
+            last_ok_frame_ts = now_rec
+            prev_loop_tick = now_rec
+            return True
 
         is_video_file = not is_rtsp and isinstance(source_url, str) and os.path.isfile(source_url)
         video_fps = cap.get(cv2.CAP_PROP_FPS) if is_video_file else 25.0
         if not video_fps or video_fps <= 0 or video_fps > 60:
             video_fps = 25.0
         frame_delay = 1.0 / video_fps if is_video_file else 0.0
+        # Hemat CPU RTSP: decode 1 dari setiap N frame via cap.grab() (default 2 -> 25 FPS ke ~12.5 FPS tanpa buffer delay)
+        try:
+            stream_frame_skip = max(1, int(os.environ.get("ANPR_STREAM_FRAME_SKIP", "2"))) if is_rtsp else 1
+        except (TypeError, ValueError):
+            stream_frame_skip = 2 if is_rtsp else 1
 
         while self.running:
-            ret, frame = cap.read()
+            t_loop_start = time.time()
+            if is_rtsp and (t_loop_start - prev_loop_tick) > sleep_jump_sec:
+                if not _reconnect_stream(f"Terdeteksi jeda sistem/Windows Sleep ({t_loop_start - prev_loop_tick:.1f}s), menyegarkan koneksi RTSP otomatis..."):
+                    break
+                continue
+            prev_loop_tick = t_loop_start
+
+            if stream_frame_skip > 1:
+                grabbed = cap.grab()
+                t_after_grab = time.time()
+                if is_rtsp and (t_after_grab - t_loop_start) > sleep_jump_sec:
+                    if not _reconnect_stream(f"Koneksi RTSP macet/bangun dari Sleep ({t_after_grab - t_loop_start:.1f}s), menyegarkan otomatis..."):
+                        break
+                    continue
+                if not grabbed:
+                    ret, frame = False, None
+                else:
+                    raw_grab_idx += 1
+                    if (raw_grab_idx % stream_frame_skip) != 0:
+                        if is_rtsp and (t_after_grab - last_ok_frame_ts) > stall_timeout_sec:
+                            if not _reconnect_stream(f"Frame RTSP macet >{stall_timeout_sec:.0f}s, menghubungkan ulang otomatis..."):
+                                break
+                        continue
+                    ret, frame = cap.retrieve()
+            else:
+                ret, frame = cap.read()
+                t_after_read = time.time()
+                if is_rtsp and (t_after_read - t_loop_start) > sleep_jump_sec:
+                    if not _reconnect_stream(f"Koneksi RTSP macet/bangun dari Sleep ({t_after_read - t_loop_start:.1f}s), menyegarkan otomatis..."):
+                        break
+                    continue
+
             if not ret or frame is None:
                 if is_video_file:
                     # Loop video kembali ke awal secara terus-menerus
@@ -1279,15 +1419,11 @@ class CameraStreamManager:
                     time.sleep(0.04)
                     continue
                 fail_count += 1
-                if fail_count > 30:
-                    print(f"[STREAM WARN {self.gate_id}] Kehilangan sinyal video, mencoba menghubungkan ulang...")
-                    cap.release()
-                    time.sleep(1.0)
-                    if is_rtsp:
-                        cap = cv2.VideoCapture(source_url, cv2.CAP_FFMPEG)
-                    else:
-                        cap = cv2.VideoCapture(source_url)
-                    fail_count = 0
+                now_fail = time.time()
+                if fail_count >= 10 or (is_rtsp and (now_fail - last_ok_frame_ts) > stall_timeout_sec):
+                    if not _reconnect_stream(f"Sinyal video terputus/macet (fail={fail_count}, idle={now_fail - last_ok_frame_ts:.1f}s), menghubungkan ulang otomatis..."):
+                        break
+                    continue
                 time.sleep(0.05)
                 continue
 
@@ -1299,33 +1435,35 @@ class CameraStreamManager:
 
             # Hitung FPS aktual
             now = time.time()
+            last_ok_frame_ts = now
+            if self.status != "connected":
+                with self.lock:
+                    self.status = "connected"
+                    self.error_msg = ""
             if now - fps_timer >= 1.0:
                 self.fps = frame_count / (now - fps_timer)
                 frame_count = 0
                 fps_timer = now
 
-            # Optimasi Resolusi Optimal (Auto-720p 1280x720 untuk latensi rendah di Raspberry Pi)
+            # Optimasi Resolusi Optimal (Auto-720p 1280x720 untuk latensi rendah)
             h, w = frame.shape[:2]
             if w > 1280:
                 target_h_720 = int(round(h * (1280.0 / w)))
                 frame = cv2.resize(frame, (1280, target_h_720), interpolation=cv2.INTER_LINEAR)
-                h, w = frame.shape[:2]
 
-            # Resize proporsional untuk tampilan web (ringan, jernih, dan sangat mulus)
-            target_w = 960
-            target_h = int(h * (target_w / float(w)))
-            small_frame = cv2.resize(frame, (target_w, target_h), interpolation=cv2.INTER_LINEAR)
-            ret_j, jpeg_buf = cv2.imencode('.jpg', small_frame, [int(cv2.IMWRITE_JPEG_QUALITY), 75])
+            # Lazy On-Demand JPEG: simpan frame mentah saja; JPEG hanya di-encode saat Dashboard dibuka
+            with self.condition:
+                self.latest_frame = frame
+                self.latest_jpeg = None
+                self.latest_frame_time = time.time()
+                self.frame_id += 1
+                self.condition.notify_all()
 
-            if ret_j:
-                with self.condition:
-                    self.latest_frame = frame
-                    self.latest_jpeg = jpeg_buf.tobytes()
-                    self.latest_frame_time = time.time()
-                    self.frame_id += 1
-                    self.condition.notify_all()
-
-        cap.release()
+        try:
+            if cap is not None:
+                cap.release()
+        except Exception:
+            pass
         with self.lock:
             self.cap = None
             if not self.running:
@@ -3276,6 +3414,7 @@ class VehicleTrack:
         self.last_plate_update_time = 0.0
         self.plate_attempt_count = 0
         self.ocr_attempt_count = 0
+        self.last_ocr_submit_time = 0.0
         self.frames_since_plate_det = 0
         self.velocity = [0.0, 0.0]
         self.track_confidence = 0.0
@@ -3621,7 +3760,8 @@ timestamp={self.first_good_ocr_time:.3f}""")
         if is_time_lost or is_left_roi:
             self.lost_interest = True
             self.lost_interest_time = now
-            print(f"[LOST INTEREST] Track {self.track_id} ditandai LOST (age={time_since_seen:.2f}s, outside_frames={self.frames_outside_after_inside})")
+            if is_verbose_log():
+                print(f"[LOST INTEREST] Track {self.track_id} ditandai LOST (age={time_since_seen:.2f}s, outside_frames={self.frames_outside_after_inside})")
 
             if self.status in ["CONFIRMED", "HISTORY_SAVED"] or self.history_saved:
                 return self.status
@@ -3641,13 +3781,15 @@ timestamp={self.first_good_ocr_time:.3f}""")
 
                 if can_finalize:
                     reason = f"LOST_INTEREST_FINALIZED (count={best_count}, conf={best_conf:.2f})"
-                    print(f"[LOST INTEREST] Kandidat '{best_cln}' memenuhi syarat konfirmasi -> Finalisasi ke Entry History!")
+                    if is_verbose_log():
+                        print(f"[LOST INTEREST] Kandidat '{best_cln}' memenuhi syarat konfirmasi -> Finalisasi ke Entry History!")
                     self.confirmation_time = now
                     self.confirmation_reason = reason
                     self._finalize_confirmation(best_obs["text"], best_conf, matching_count=best_count, reason=reason)
                     return "CONFIRMED"
                 else:
-                    print(f"[LOST INTEREST] Kandidat '{best_cln}' TIDAK memenuhi syarat (count={best_count}, conf={best_conf:.2f}) -> Dibuang tanpa masuk riwayat!")
+                    if is_verbose_log():
+                        print(f"[LOST INTEREST] Kandidat '{best_cln}' TIDAK memenuhi syarat (count={best_count}, conf={best_conf:.2f}) -> Dibuang tanpa masuk riwayat!")
                     self.status = "UNREADABLE" if unreadable_status_enabled() else "DISCARDED"
                     return self.status
             else:
@@ -4085,7 +4227,8 @@ class VehicleConfirmationManager:
                 self.tracks[tid].gate_id = self.gate_id
                 if bbox:
                     self.tracks[tid].last_bbox = bbox
-                print(f"[TRACK_CREATED]\ngate={self.gate_id}\ntrack_id={tid}\nframe_id={frame_id}", flush=True)
+                if is_verbose_log():
+                    print(f"[TRACK_CREATED]\ngate={self.gate_id}\ntrack_id={tid}\nframe_id={frame_id}", flush=True)
             else:
                 self.tracks[tid].last_seen = time.time()
                 if bbox:
@@ -4106,7 +4249,8 @@ class VehicleConfirmationManager:
                 if not was_lost and trk.lost_interest:
                     newly_lost_tracks.append(trk)
                     trk.lifecycle_state = "EXITING"
-                    print(f"[TRACK_EXITING]\ntrack_id={tid}", flush=True)
+                    if is_verbose_log():
+                        print(f"[TRACK_EXITING]\ntrack_id={tid}", flush=True)
                 if prev_status != "CONFIRMED" and new_status == "CONFIRMED":
                     newly_confirmed_tracks.append(trk)
 
@@ -4117,10 +4261,11 @@ class VehicleConfirmationManager:
             for tid in stale_ids:
                 trk = self.tracks[tid]
                 trk.lifecycle_state = "EXPIRED"
-                print(f"[TRACK_EXPIRED]\ntrack_id={tid}", flush=True)
+                if is_verbose_log():
+                    print(f"[TRACK_EXPIRED]\ntrack_id={tid}", flush=True)
                 del self.tracks[tid]
 
-            if stale_ids:
+            if stale_ids and is_verbose_log():
                 active_ids = [t for t, tr in self.tracks.items() if tr.lifecycle_state == "ACTIVE"]
                 print(f"[ACTIVE_TRACKS]\ntrack_ids={active_ids}", flush=True)
 
@@ -4187,21 +4332,24 @@ class VehicleConfirmationManager:
             for tid in stale_ids:
                 trk = self.tracks[tid]
                 trk.lifecycle_state = "EXPIRED"
-                print(f"[TRACK_EXPIRED]\ntrack_id={tid}", flush=True)
+                if is_verbose_log():
+                    print(f"[TRACK_EXPIRED]\ntrack_id={tid}", flush=True)
                 del self.tracks[tid]
-            if stale_ids:
+            if stale_ids and is_verbose_log():
                 active_ids = [t for t, tr in self.tracks.items() if tr.lifecycle_state == "ACTIVE"]
                 print(f"[ACTIVE_TRACKS]\ntrack_ids={active_ids}", flush=True)
 
             if not detections:
                 if self.primary_track_id is not None:
-                    print(f"[PRIMARY_SWITCH]\nold_track_id={self.primary_track_id}\nnew_track_id=None", flush=True)
+                    if is_verbose_log():
+                        print(f"[PRIMARY_SWITCH]\nold_track_id={self.primary_track_id}\nnew_track_id=None", flush=True)
                     self.primary_track_id = None
                 for tid, trk in self.tracks.items():
                     trk.frames_missing = getattr(trk, 'frames_missing', 0) + 1
                     if trk.frames_missing > 3 and trk.lifecycle_state == "ACTIVE":
                         trk.lifecycle_state = "EXITING"
-                        print(f"[TRACK_EXITING]\ntrack_id={tid}", flush=True)
+                        if is_verbose_log():
+                            print(f"[TRACK_EXITING]\ntrack_id={tid}", flush=True)
                 return []
 
             # Jika single photo upload manual (bukan live stream)
@@ -4302,7 +4450,8 @@ time_from_good_ocr_to_confirmation_ms=0.0""")
                 if tid not in self.tracks:
                     self.tracks[tid] = VehicleTrack(tid, det)
                     track = self.tracks[tid]
-                    print(f"[TRACK_CREATED]\ntrack_id={tid}", flush=True)
+                    if is_verbose_log():
+                        print(f"[TRACK_CREATED]\ntrack_id={tid}", flush=True)
                 else:
                     track = self.tracks[tid]
                     track.add_frame(det)
@@ -4310,7 +4459,8 @@ time_from_good_ocr_to_confirmation_ms=0.0""")
                 track.frames_missing = 0
                 if track.lifecycle_state != "ACTIVE" and not track.lost_interest:
                     track.lifecycle_state = "ACTIVE"
-                    print(f"[TRACK_ACTIVE]\ntrack_id={tid}", flush=True)
+                    if is_verbose_log():
+                        print(f"[TRACK_ACTIVE]\ntrack_id={tid}", flush=True)
 
                 # Pasang status temporal konfirmasi & telemetry ke detection object
                 det["inside_interest_area"] = track.inside_interest_area
@@ -4408,14 +4558,16 @@ time_from_good_ocr_to_confirmation_ms=0.0""")
                     trk.frames_missing = getattr(trk, 'frames_missing', 0) + 1
                     if trk.frames_missing > 3 and trk.lifecycle_state == "ACTIVE":
                         trk.lifecycle_state = "EXITING"
-                        print(f"[TRACK_EXITING]\ntrack_id={tid}", flush=True)
+                        if is_verbose_log():
+                            print(f"[TRACK_EXITING]\ntrack_id={tid}", flush=True)
 
             # Primary Track Switching Tracking: prioritaskan mobil yang sedang ANALYZING (mobil antre baru), baru kemudian mobil yang sudah CONFIRMED
             active_candidates = [d for d in updated_detections if d.get("inside_interest_area") and not d.get("lost_interest") and d.get("status") != "OUTSIDE_ROI"]
             unconfirmed = [d for d in active_candidates if d.get("status") == "ANALYZING"]
             new_primary_id = (unconfirmed[0].get("track_id") if unconfirmed else (active_candidates[0].get("track_id") if active_candidates else None))
             if new_primary_id != self.primary_track_id:
-                print(f"[PRIMARY_SWITCH]\nold_track_id={self.primary_track_id}\nnew_track_id={new_primary_id}", flush=True)
+                if is_verbose_log():
+                    print(f"[PRIMARY_SWITCH]\nold_track_id={self.primary_track_id}\nnew_track_id={new_primary_id}", flush=True)
                 self.primary_track_id = new_primary_id
 
             return updated_detections
@@ -4463,13 +4615,15 @@ def _async_body_task(track_id, full_img, bbox, initial_vtype, v_conf, has_bus_de
             has_pending_rec = any(r.get("track_id") == track_id and not r.get("body_style") for r in LATEST_RECORDS)
             is_confirmed_trk = bool(track and (track.history_saved or track.status in ('CONFIRMED', 'HISTORY_SAVED')))
             if not track and not has_pending_rec:
-                print(f"[STALE_RESULT_DISCARDED]\ntrack_id={track_id}\nframe_id={frame_id}\nreason=TRACK_INACTIVE_OR_CACHED", flush=True)
+                if is_verbose_log():
+                    print(f"[STALE_RESULT_DISCARDED]\ntrack_id={track_id}\nframe_id={frame_id}\nreason=TRACK_INACTIVE_OR_CACHED", flush=True)
                 return
             if track and track.cached_body_style and not has_pending_rec:
                 return
             if track and not is_confirmed_trk and not has_pending_rec:
                 if getattr(track, 'lifecycle_state', '') in ('LOST', 'EXPIRED', 'DISCARDED') or track.lost_interest or (getattr(track, 'lifecycle_state', '') == 'EXITING' and getattr(track, 'frames_missing', 0) > 3):
-                    print(f"[STALE_RESULT_DISCARDED]\ntrack_id={track_id}\nframe_id={frame_id}\nreason=TRACK_INACTIVE_OR_CACHED", flush=True)
+                    if is_verbose_log():
+                        print(f"[STALE_RESULT_DISCARDED]\ntrack_id={track_id}\nframe_id={frame_id}\nreason=TRACK_INACTIVE_OR_CACHED", flush=True)
                     return
             busy = bool(track and (track.plate_pending or track.ocr_pending))
 
@@ -4488,7 +4642,8 @@ def _async_body_task(track_id, full_img, bbox, initial_vtype, v_conf, has_bus_de
             full_img, bbox, initial_vtype, v_conf, has_bus_det=has_bus_det, body_hints=body_hints
         )
         body_duration_ms = (time.time() - t_infer_0) * 1000.0
-        print(f"[BODY_INFER_END]\ntrack_id={track_id}\nframe_id={frame_id}\nduration_ms={body_duration_ms:.1f}\nqueue_wait_ms={queue_wait_ms:.1f}\nbody_style={body_style}", flush=True)
+        if is_verbose_log():
+            print(f"[BODY_INFER_END]\ntrack_id={track_id}\nframe_id={frame_id}\nduration_ms={body_duration_ms:.1f}\nqueue_wait_ms={queue_wait_ms:.1f}\nbody_style={body_style}", flush=True)
 
         updated_rec = None
         conf_rounded = round(body_style_conf, 3) if body_style_conf else None
@@ -4605,6 +4760,16 @@ def _async_body_task(track_id, full_img, bbox, initial_vtype, v_conf, has_bus_de
         })
 
 
+def _should_allow_ocr_attempt(track, now_ts=None, burst_limit=5, retry_cooldown_sec=1.5):
+    """Izinkan burst OCR awal (<= burst_limit), lalu retry berkala tiap retry_cooldown_sec agar engine tidak pernah bisu permanen."""
+    attempts = getattr(track, 'ocr_attempt_count', 0)
+    if attempts < burst_limit:
+        return True
+    now_val = time.time() if now_ts is None else float(now_ts)
+    last_submit = float(getattr(track, 'last_ocr_submit_time', 0.0) or 0.0)
+    return (now_val - last_submit) >= retry_cooldown_sec
+
+
 def _async_plate_task(track_id, vehicle_crop, v_bbox, full_img, iw, ih, submit_time, initial_vtype="car", frame_id=None, capture_timestamp=None, alignment_only=False, gate_id="IN"):
     """Worker task untuk asynchronous Plate Detection di background thread pool terisolasi per gate."""
     cm = GATES[gate_id].confirmation_manager if ('GATES' in globals() and gate_id in GATES) else globals().get('confirmation_manager')
@@ -4612,7 +4777,8 @@ def _async_plate_task(track_id, vehicle_crop, v_bbox, full_img, iw, ih, submit_t
         return
     t_infer_start = time.time()
     queue_wait_ms = max(0.0, (t_infer_start - submit_time) * 1000.0) if submit_time else 0.0
-    print(f"[PLATE_INFER_START]\ngate={gate_id}\ntrack_id={track_id}\nframe_id={frame_id}\nqueue_wait_ms={queue_wait_ms:.1f}\nalignment_only={alignment_only}", flush=True)
+    if is_verbose_log():
+        print(f"[PLATE_INFER_START]\ngate={gate_id}\ntrack_id={track_id}\nframe_id={frame_id}\nqueue_wait_ms={queue_wait_ms:.1f}\nalignment_only={alignment_only}", flush=True)
     try:
         with cm.lock:
             track = cm.tracks.get(track_id)
@@ -4625,7 +4791,8 @@ def _async_plate_task(track_id, vehicle_crop, v_bbox, full_img, iw, ih, submit_t
             if not is_dead and not alignment_only:
                 is_dead = bool(track.is_locked or track.status in ('CONFIRMED', 'HISTORY_SAVED'))
             if is_dead:
-                print(f"[STALE_RESULT_DISCARDED]\ngate={gate_id}\ntrack_id={track_id}\nframe_id={frame_id}\nreason=TRACK_INACTIVE_OR_LOCKED", flush=True)
+                if is_verbose_log():
+                    print(f"[STALE_RESULT_DISCARDED]\ngate={gate_id}\ntrack_id={track_id}\nframe_id={frame_id}\nreason=TRACK_INACTIVE_OR_LOCKED", flush=True)
                 return
             attempt_count = track.plate_attempt_count
             est_rel = list(track.rel_plate_bbox) if track.rel_plate_bbox else None
@@ -4768,7 +4935,8 @@ def _async_plate_task(track_id, vehicle_crop, v_bbox, full_img, iw, ih, submit_t
 
         t_plate_end = time.time()
         plate_duration_ms = (t_plate_end - t_infer_start) * 1000.0
-        print(f"[PLATE_INFER_END]\ntrack_id={track_id}\nframe_id={frame_id}\nduration_ms={plate_duration_ms:.1f}\nqueue_wait_ms={queue_wait_ms:.1f}\nfound={abs_plate_bbox is not None}", flush=True)
+        if is_verbose_log():
+            print(f"[PLATE_INFER_END]\ntrack_id={track_id}\nframe_id={frame_id}\nduration_ms={plate_duration_ms:.1f}\nqueue_wait_ms={queue_wait_ms:.1f}\nfound={abs_plate_bbox is not None}", flush=True)
 
         ocr_to_submit = None
         updated_ok = False
@@ -4777,7 +4945,8 @@ def _async_plate_task(track_id, vehicle_crop, v_bbox, full_img, iw, ih, submit_t
         with cm.lock:
             track = cm.tracks.get(track_id)
             if not track or getattr(track, 'lifecycle_state', '') in ('EXITING', 'LOST', 'EXPIRED', 'DISCARDED') or track.lost_interest:
-                print(f"[STALE_RESULT_DISCARDED]\ntrack_id={track_id}\nframe_id={frame_id}\nreason=TRACK_INACTIVE", flush=True)
+                if is_verbose_log():
+                    print(f"[STALE_RESULT_DISCARDED]\ntrack_id={track_id}\nframe_id={frame_id}\nreason=TRACK_INACTIVE", flush=True)
                 return
             if not alignment_only:
                 track.plate_infer_ms = plate_duration_ms
@@ -4798,28 +4967,31 @@ def _async_plate_task(track_id, vehicle_crop, v_bbox, full_img, iw, ih, submit_t
                         min_crop_w = 64 if full_img.shape[1] >= 800 else 40
                         min_crop_h = 24 if full_img.shape[1] >= 800 else 16
                         # Sweet Spot Trigger Filter:
-                        # Picu OCR hanya jika ukuran plat cukup (tinggi >= 24px) dan ketajaman (Laplacian var >= 25.0),
-                        # serta batasi maksimal 5 pembacaan OCR per kendaraan agar CPU tidak terbebani terus-menerus.
+                        # Picu OCR hanya jika ukuran plat cukup (tinggi >= 24px) dan ketajaman (Laplacian var >= 25.0).
+                        # Burst awal 5x langsung, lalu retry berkala tiap 1.5 detik jika belum terkonfirmasi (anti-bisu & tetap hemat CPU).
                         if plate_crop.size > 0 and crop_w >= min_crop_w and crop_h >= min_crop_h and (plate_conf_val is None or plate_conf_val >= 0.25):
                             gray_crop = cv2.cvtColor(plate_crop, cv2.COLOR_BGR2GRAY)
                             sharpness = float(cv2.Laplacian(gray_crop, cv2.CV_64F).var())
-                            if sharpness >= 25.0 and getattr(track, 'ocr_attempt_count', 0) < 5:
+                            now_ocr_ts = time.time()
+                            if sharpness >= 25.0 and _should_allow_ocr_attempt(track, now_ts=now_ocr_ts):
                                 crop_q = compute_crop_quality(plate_crop, plate_conf_val)
                                 if not track.ocr_pending:
                                     track.ocr_attempt_count = getattr(track, 'ocr_attempt_count', 0) + 1
+                                    track.last_ocr_submit_time = now_ocr_ts
                                     job_id = get_next_ocr_job_id()
                                     track.ocr_pending = True
                                     track.last_ocr_job_id = job_id
-                                    ocr_to_submit = (job_id, track_id, plate_crop, crop_q, full_img, time.time(), frame_id, capture_timestamp, gate_id)
+                                    ocr_to_submit = (job_id, track_id, plate_crop, crop_q, full_img, now_ocr_ts, frame_id, capture_timestamp, gate_id)
                                 else:
                                     # Replace pending OCR crop only if none is queued or new crop is not degraded
                                     if track.pending_ocr_job is None or crop_q >= (track.pending_ocr_job[3] or 0.0) * 0.90:
                                         job_id = get_next_ocr_job_id()
-                                        track.pending_ocr_job = (job_id, track_id, plate_crop, crop_q, full_img, time.time(), frame_id, capture_timestamp, gate_id)
+                                        track.pending_ocr_job = (job_id, track_id, plate_crop, crop_q, full_img, now_ocr_ts, frame_id, capture_timestamp, gate_id)
 
         if abs_plate_bbox is not None and updated_ok:
             t_plate_sent = time.time()
-            print(f"[PLATE_DETECTION]\ntrack_id={track_id}\nframe_id={frame_id}\nplate_bbox={abs_plate_bbox}\nconf={plate_conf_val}", flush=True)
+            if is_verbose_log():
+                print(f"[PLATE_DETECTION]\ntrack_id={track_id}\nframe_id={frame_id}\nplate_bbox={abs_plate_bbox}\nconf={plate_conf_val}", flush=True)
             # FAST PLATE BBOX: Broadcast immediately to WebSocket without waiting for OCR!
             ws_broadcaster.broadcast({
                 "type": "plate_update",
@@ -4904,7 +5076,8 @@ def _async_ocr_task(job_id, track_id, crop, crop_q, full_img, submit_time, frame
         return
     t_ocr_start = time.time()
     queue_wait_ms = max(0.0, (t_ocr_start - submit_time) * 1000.0) if submit_time else 0.0
-    print(f"[OCR_START]\ngate={gate_id}\ntrack_id={track_id}\nframe_id={frame_id}\nqueue_wait_ms={queue_wait_ms:.1f}", flush=True)
+    if is_verbose_log():
+        print(f"[OCR_START]\ngate={gate_id}\ntrack_id={track_id}\nframe_id={frame_id}\nqueue_wait_ms={queue_wait_ms:.1f}", flush=True)
     try:
         with cm.lock:
             track = cm.tracks.get(track_id)
@@ -4917,7 +5090,8 @@ def _async_ocr_task(job_id, track_id, crop, crop_q, full_img, submit_time, frame
                 track.status in ('CONFIRMED', 'HISTORY_SAVED')
             )
             if is_dead:
-                print(f"[STALE_RESULT_DISCARDED]\ngate={gate_id}\ntrack_id={track_id}\nframe_id={frame_id}\nreason=TRACK_INACTIVE_OR_LOCKED", flush=True)
+                if is_verbose_log():
+                    print(f"[STALE_RESULT_DISCARDED]\ngate={gate_id}\ntrack_id={track_id}\nframe_id={frame_id}\nreason=TRACK_INACTIVE_OR_LOCKED", flush=True)
                 return
             track_vtype = getattr(track, 'cached_vtype', None) or (track.frames[-1].get("vehicle_type") if getattr(track, 'frames', None) else None)
 
@@ -4943,8 +5117,9 @@ def _async_ocr_task(job_id, track_id, crop, crop_q, full_img, submit_time, frame
         method = res.get("method", "ensemble")
         raw_paddle = res.get("paddle_raw", "")
         raw_char = res.get("char_raw", "")
-        print(f"[OCR_END]\ntrack_id={track_id}\nframe_id={frame_id}\ntext={text}\nconfidence={conf:.2f}\nduration_ms={ocr_duration_ms:.1f}\nqueue_wait_ms={queue_wait_ms:.1f}", flush=True)
-        print(f"[OCR_RESULT]\ntrack_id={track_id}\nframe_id={frame_id}\nraw_paddle={raw_paddle}\nraw_char={raw_char}\nfinal={text}\nconf={conf:.2f}", flush=True)
+        if is_verbose_log():
+            print(f"[OCR_END]\ntrack_id={track_id}\nframe_id={frame_id}\ntext={text}\nconfidence={conf:.2f}\nduration_ms={ocr_duration_ms:.1f}\nqueue_wait_ms={queue_wait_ms:.1f}", flush=True)
+            print(f"[OCR_RESULT]\ntrack_id={track_id}\nframe_id={frame_id}\nraw_paddle={raw_paddle}\nraw_char={raw_char}\nfinal={text}\nconf={conf:.2f}", flush=True)
 
         is_newly_confirmed = False
         confirmed_data = None
@@ -4959,7 +5134,8 @@ def _async_ocr_task(job_id, track_id, crop, crop_q, full_img, submit_time, frame
                 (getattr(track, 'lifecycle_state', '') == 'EXITING' and getattr(track, 'frames_missing', 0) > 3)
             )
             if is_dead:
-                print(f"[STALE_RESULT_DISCARDED]\ntrack_id={track_id}\nframe_id={frame_id}\nreason=TRACK_INACTIVE", flush=True)
+                if is_verbose_log():
+                    print(f"[STALE_RESULT_DISCARDED]\ntrack_id={track_id}\nframe_id={frame_id}\nreason=TRACK_INACTIVE", flush=True)
                 return
             track.ocr_infer_ms = ocr_duration_ms
             prev_status = track.status
@@ -5027,6 +5203,8 @@ def _async_ocr_task(job_id, track_id, crop, crop_q, full_img, submit_time, frame
                         next_ocr_job = track.pending_ocr_job
                         track.pending_ocr_job = None
                         track.ocr_pending = True
+                        track.ocr_attempt_count = getattr(track, 'ocr_attempt_count', 0) + 1
+                        track.last_ocr_submit_time = time.time()
                         track.last_ocr_job_id = next_ocr_job[0]
                     else:
                         track.ocr_pending = False
@@ -5268,7 +5446,8 @@ def run_anpr(image_input, vehicle_conf=None, motorcycle_conf=None, plate_conf=No
                             trk_check.last_seen = time.time()
                             if trk_check.lost_interest_time is None:
                                 trk_check.lost_interest_time = time.time()
-                            print(f"[PLATE_EXITED_ROI] track_id={t_id} frame_id={frame_id} plate={trk_check.best_candidate_display} -> dismissed immediately to focus on trailing vehicle", flush=True)
+                            if is_verbose_log():
+                                print(f"[PLATE_EXITED_ROI] track_id={t_id} frame_id={frame_id} plate={trk_check.best_candidate_display} -> dismissed immediately to focus on trailing vehicle", flush=True)
                             continue
 
                 c["_inside_roi"] = True
@@ -5353,7 +5532,7 @@ def run_anpr(image_input, vehicle_conf=None, motorcycle_conf=None, plate_conf=No
                 "raw_count": len(pdet_fallback.boxes)
             })
 
-    if candidates:
+    if candidates and is_verbose_log():
         v_conf_log = f" veh_conf={candidates[0]['v_conf']:.3f} ({candidates[0]['v_conf']*100:.1f}%)"
         print(f"[VEHICLE_RESULT] frame_id={frame_id} count={len(candidates)} active_track_id={candidates[0]['track_id']}{v_conf_log}", flush=True)
     any_inside_roi = bool(candidates)
@@ -5382,7 +5561,8 @@ def run_anpr(image_input, vehicle_conf=None, motorcycle_conf=None, plate_conf=No
             cand_track_id = tid
             existing_trk.vehicle_infer_ms = pure_infer_ms
             existing_trk.vehicle_lock_wait_ms = lock_wait_ms
-            print(f"[PERF_VEHICLE] frame_id={frame_id} track_id={tid} veh_conf={v_conf:.3f} ({v_conf*100:.1f}%) duration_ms={t_yolo_duration_ms:.1f} infer_ms={pure_infer_ms:.1f} lock_wait_ms={lock_wait_ms:.1f}", flush=True)
+            if is_verbose_log():
+                print(f"[PERF_VEHICLE] frame_id={frame_id} track_id={tid} veh_conf={v_conf:.3f} ({v_conf*100:.1f}%) duration_ms={t_yolo_duration_ms:.1f} infer_ms={pure_infer_ms:.1f} lock_wait_ms={lock_wait_ms:.1f}", flush=True)
 
             # Cek apakah ada deteksi 'bus' di area kendaraan ini
             has_bus_det = any(
@@ -5827,7 +6007,7 @@ def run_anpr(image_input, vehicle_conf=None, motorcycle_conf=None, plate_conf=No
     primary_det = results_out[0] if results_out else {}
     plate_str = primary_det.get("license_plate") or ""
     ocr_conf_val = primary_det.get("plate_confidence") or primary_det.get("ocr_confidence") or primary_det.get("confidence") or 0.0
-    if not is_stream or plate_str:
+    if not is_stream or (plate_str and is_verbose_log()):
         print(f"[BACKEND_RESULT] gate={gate_id} frame_id={frame_id if frame_id is not None else '-'} plate={plate_str} OCR_conf={ocr_conf_val:.2f} | YOLO={t_yolo_duration_ms:.1f} OCR={t_ocr_total * 1000:.1f} total={t_total * 1000:.1f}", flush=True)
 
     if (not is_stream and (candidates or results_out)) or (plate_str and os.environ.get("ANPR_VERBOSE_TELEMETRY", "0") == "1"):
@@ -6131,8 +6311,44 @@ class StreamInferenceWorker:
             old_thread.join(timeout=0.5)
         print(f"[INFO] StreamInferenceWorker[{self.gate_id}] dihentikan.")
 
+    def _compute_roi_motion(self, frame, roi, prev_gray):
+        """Hitung skor perbedaan piksel ringan (~1 ms) pada crop ROI 160x90 untuk Adaptive Idle CPU Saver."""
+        try:
+            fh, fw = frame.shape[:2]
+            if isinstance(roi, dict):
+                x1 = int(max(0.0, min(1.0, float(roi.get("x_min", 0.15)))) * fw)
+                y1 = int(max(0.0, min(1.0, float(roi.get("y_min", 0.10)))) * fh)
+                x2 = int(max(0.0, min(1.0, float(roi.get("x_max", 0.95)))) * fw)
+                y2 = int(max(0.0, min(1.0, float(roi.get("y_max", 0.90)))) * fh)
+            elif isinstance(roi, (list, tuple)) and len(roi) >= 4:
+                y1 = int(max(0.0, min(1.0, float(roi[0]))) * fh)
+                x1 = int(max(0.0, min(1.0, float(roi[1]))) * fw)
+                y2 = int(max(0.0, min(1.0, float(roi[2]))) * fh)
+                x2 = int(max(0.0, min(1.0, float(roi[3]))) * fw)
+            else:
+                x1, y1, x2, y2 = 0, 0, fw, fh
+            if x2 <= x1 + 10 or y2 <= y1 + 10:
+                crop = frame
+            else:
+                crop = frame[y1:y2, x1:x2]
+            small = cv2.resize(crop, (160, 90), interpolation=cv2.INTER_AREA)
+            gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+            if prev_gray is None or prev_gray.shape != gray.shape:
+                return 999.0, gray
+            diff_score = float(np.mean(cv2.absdiff(gray, prev_gray)))
+            return diff_score, gray
+        except Exception:
+            return 999.0, prev_gray
+
     def _loop(self):
         last_processed_frame_id = -1
+        prev_roi_gray = None
+        last_yolo_run_ts = 0.0
+        last_heartbeat_ts = time.time()
+        idle_poll_sec = float(os.environ.get("ANPR_IDLE_POLL_SEC", "0.25"))
+        motion_thresh = float(os.environ.get("ANPR_MOTION_DIFF_THRESH", "8.0"))
+        heartbeat_sec = float(os.environ.get("ANPR_HEARTBEAT_SEC", "60.0"))
+
         while self.running:
             csm = self.gate_context.camera_stream_manager if self.gate_context else globals().get('camera_stream_manager')
             cm = self.gate_context.confirmation_manager if self.gate_context else globals().get('confirmation_manager')
@@ -6162,11 +6378,44 @@ class StreamInferenceWorker:
                 continue
 
             has_pending_ocr = False
+            has_active_track = False
+            has_only_confirmed = False
             if cm:
                 with cm.lock:
-                    has_pending_ocr = any(getattr(t, 'ocr_pending', False) for t in cm.tracks.values())
+                    active_trks = [
+                        t for t in cm.tracks.values()
+                        if not t.lost_interest and t.status not in ("DISCARDED", "UNREADABLE", "LOST")
+                        and getattr(t, "lifecycle_state", "") != "EXPIRED"
+                    ]
+                    has_active_track = len(active_trks) > 0
+                    has_pending_ocr = any(getattr(t, 'ocr_pending', False) for t in active_trks)
+                    if has_active_track and not has_pending_ocr:
+                        has_only_confirmed = all(t.status in ("CONFIRMED", "HISTORY_SAVED") for t in active_trks)
+
+            now_loop = time.time()
+
+            # Clean Heartbeat setiap 60 detik saat idle agar operator tahu sistem sehat tanpa spam log
+            if heartbeat_sec > 0 and (now_loop - last_heartbeat_ts) >= heartbeat_sec:
+                last_heartbeat_ts = now_loop
+                ts_hm = datetime.datetime.now().strftime("%H:%M:%S")
+                st_lbl = "ACTIVE" if has_active_track else "IDLE (Menunggu kendaraan)"
+                print(f"[{ts_hm}] [HEARTBEAT] [{self.gate_id}] Camera: CONNECTED | Status: {st_lbl}", flush=True)
+
+            # Adaptive Idle / Motion-Gated CPU Saver:
+            # Saat gerbang kosong (tidak ada track aktif/OCR), cek perbedaan piksel ROI (~1 ms).
+            # Jika tidak ada gerakan & YOLO baru saja jalan < idle_poll_sec (0.25s), lewati YOLO untuk menghemat ~60-80% CPU.
+            if adaptive_idle_enabled() and not has_active_track and not has_pending_ocr:
+                diff_score, prev_roi_gray = self._compute_roi_motion(frame, roi, prev_roi_gray)
+                if diff_score < motion_thresh and (now_loop - last_yolo_run_ts) < idle_poll_sec:
+                    self.last_processed_frame_time = frame_capture_time or now_loop
+                    time.sleep(0.04)
+                    continue
+            else:
+                # Reset referensi motion saat sedang aktif agar transisi ke idle selalu bersih
+                prev_roi_gray = None
 
             t0 = time.time()
+            last_yolo_run_ts = t0
             try:
                 result = run_anpr(
                     frame,
@@ -6248,7 +6497,10 @@ class StreamInferenceWorker:
                     if det_ids:
                         print(f"[DETECTION_SENT]\ngate={self.gate_id}\nframe_id={frame_id}\nactive_tracks={det_ids}", flush=True)
                         print(f"[PERF_TOTAL]\ngate={self.gate_id}\nframe_id={frame_id}\nduration_ms={det_time_ms}", flush=True)
-                time.sleep(0.05 if has_pending_ocr else 0.01)
+                if has_only_confirmed and adaptive_idle_enabled():
+                    time.sleep(0.08)
+                else:
+                    time.sleep(0.05 if has_pending_ocr else 0.01)
             except Exception as e:
                 print(f"[STREAM INFERENCE ERROR {self.gate_id}]: {e}")
                 time.sleep(0.05)
@@ -6813,8 +7065,8 @@ def _generate_mjpeg_stream(stream_mgr=None):
                         lambda: stream_mgr.frame_id != last_id or not stream_mgr.running,
                         timeout=0.08
                     )
-                jpeg = stream_mgr.latest_jpeg
                 last_id = stream_mgr.frame_id
+            jpeg = stream_mgr.get_latest_jpeg()
 
             if jpeg is not None:
                 yield (b'--frame\r\n'
@@ -7454,7 +7706,14 @@ def _has_pending_live_vehicle(now_epoch=None, confirmation_manager=None):
             if (now_epoch - trk.last_seen) > LIVE_TRACK_MAX_AGE_SEC:
                 continue
             if not trk.best_candidate_display:
-                return True
+                created_ts = float(getattr(trk, "created_at", now_epoch) or now_epoch)
+                is_actively_processing = (
+                    bool(getattr(trk, "ocr_pending", False))
+                    or bool(getattr(trk, "plate_pending", False))
+                    or (now_epoch - created_ts) < 1.5
+                )
+                if is_actively_processing:
+                    return True
     return False
 
 
@@ -7704,44 +7963,60 @@ def _execute_alpr_kit_capture(is_capture=False, stream_url_param="", gate_id="IN
         return jsonify(payload)
 
     # Jika StreamInferenceWorker aktif memantau stream kamera dan tidak ada live track aktif saat ini,
-    # SEBELUM mengembalikan plat kosong, lakukan verifikasi cepat (fresh scan) pada frame kamera terkini:
+    # SEBELUM mengembalikan plat kosong, lakukan verifikasi cepat (fresh scan) dengan batas deadline ketat (< 1.0s)
+    # dan TANPA allow_direct_plate_fallback agar gerbang kosong tidak pernah memicu TimedOut di Parkour!
     if not stream_url_param and _is_stream_worker_fresh(time.time(), worker=siw):
         if frame is not None and csm and csm.running:
-            try:
-                quick_res = run_anpr(frame, is_stream=False, gate_id=gate_id, interest_area=roi)
-                dets = quick_res.get("detections", [])
-                if dets and dets[0].get("license_plate"):
-                    p_det = dets[0]
-                    p_txt = p_det["license_plate"]
-                    p_conf = p_det.get("plate_confidence") or 0.85
-                    v_type = p_det.get("vehicle_type") or "car"
-                    b_style = p_det.get("body_style") or ""
-                    safe_p = re.sub(r'[^A-Za-z0-9]', '', p_txt)
-                    snap_filename = f"ALPR_{gate_id}_{now_str}_{safe_p}.jpg"
-                    snap_path = os.path.join(CAPTURES_DIR, snap_filename)
-                    try:
-                        ann_img = draw_annotations_on_image(frame.copy(), p_det, interest_area=roi)
-                        cv2.imwrite(snap_path, ann_img, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
-                    except Exception:
-                        cv2.imwrite(snap_path, frame, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
-
-                    dur_scan_ms = max(5, int((time.time() - t_req_start) * 1000))
-                    print(f"[PARKOUR_RES_SOURCE] gate={gate_id} source=fresh_frame_scan plate={p_txt} dur_ms={dur_scan_ms}", flush=True)
-                    payload = build_alpr_kit_envelope(
-                        plate_text=p_txt,
-                        abs_img_path=snap_path,
-                        conf=p_conf,
-                        v_type=v_type,
-                        b_style=b_style,
-                        duration_ms=dur_scan_ms,
-                        is_capture=is_capture
+            quick_deadline_sec = min(1.0, float(os.environ.get("ANPR_GET_PLATE_DEADLINE_SEC", "1.2")))
+            rem_quick = (t_req_start + quick_deadline_sec) - time.time()
+            qsize_q = getattr(cold_scan_executor, '_work_queue', None).qsize() if hasattr(cold_scan_executor, '_work_queue') else 0
+            if rem_quick >= 0.25 and qsize_q <= 2:
+                try:
+                    q_future = cold_scan_executor.submit(
+                        run_anpr,
+                        frame,
+                        is_stream=False,
+                        allow_direct_plate_fallback=False,
+                        gate_id=gate_id,
+                        interest_area=roi,
+                        confirmation_manager=cm,
+                        deadline_ts=t_req_start + quick_deadline_sec
                     )
-                    if last_response_image is not None:
-                        last_response_image["path"] = snap_path
-                    _remember_alpr_response_image(snap_path, gate_id=gate_id)
-                    return jsonify(payload)
-            except Exception as e_qscan:
-                print(f"[WARN] Fresh frame scan error: {e_qscan}")
+                    quick_res = q_future.result(timeout=rem_quick)
+                    dets = quick_res.get("detections", [])
+                    if dets and dets[0].get("license_plate"):
+                        p_det = dets[0]
+                        p_txt = p_det["license_plate"]
+                        p_conf = p_det.get("plate_confidence") or 0.85
+                        v_type = p_det.get("vehicle_type") or "car"
+                        b_style = p_det.get("body_style") or ""
+                        safe_p = re.sub(r'[^A-Za-z0-9]', '', p_txt)
+                        snap_filename = f"ALPR_{gate_id}_{now_str}_{safe_p}.jpg"
+                        snap_path = os.path.join(CAPTURES_DIR, snap_filename)
+                        try:
+                            ann_img = draw_annotations_on_image(frame.copy(), p_det, interest_area=roi)
+                            cv2.imwrite(snap_path, ann_img, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+                        except Exception:
+                            cv2.imwrite(snap_path, frame, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+
+                        dur_scan_ms = max(5, int((time.time() - t_req_start) * 1000))
+                        print(f"[PARKOUR_RES_SOURCE] gate={gate_id} source=fresh_frame_scan plate={p_txt} dur_ms={dur_scan_ms}", flush=True)
+                        payload = build_alpr_kit_envelope(
+                            plate_text=p_txt,
+                            abs_img_path=snap_path,
+                            conf=p_conf,
+                            v_type=v_type,
+                            b_style=b_style,
+                            duration_ms=dur_scan_ms,
+                            is_capture=is_capture
+                        )
+                        if last_response_image is not None:
+                            last_response_image["path"] = snap_path
+                        _remember_alpr_response_image(snap_path, gate_id=gate_id)
+                        return jsonify(payload)
+                except Exception as e_qscan:
+                    if is_verbose_log():
+                        print(f"[WARN] Fresh frame scan timeout/skipped: {e_qscan}")
 
         return stream_empty_fast(gate_id, csm, now_epoch, now_str, t_req_start, is_capture, gate_ctx, last_response_image)
 
@@ -8557,6 +8832,20 @@ def print_all_endpoints(host, port):
     print("--------------------------------------------------------------------------------\n", flush=True)
 
 
+def _enable_windows_keep_awake():
+    """Mencegah Windows masuk mode Sleep otomatis saat ANPR Engine berjalan (layar tetap boleh mati)."""
+    if os.name != "nt":
+        return False
+    try:
+        import ctypes
+        ES_CONTINUOUS = 0x80000000
+        ES_SYSTEM_REQUIRED = 0x00000001
+        res = ctypes.windll.kernel32.SetThreadExecutionState(ES_CONTINUOUS | ES_SYSTEM_REQUIRED)
+        return bool(res)
+    except Exception:
+        return False
+
+
 if __name__ == "__main__":
     import subprocess
     import sys
@@ -8609,6 +8898,10 @@ if __name__ == "__main__":
             print(f"[DAILY_LOGGER] Berkas log hari ini: {_dlm.get_current_log_file()}", flush=True)
         except Exception as e_log_init:
             print(f"[WARN] Gagal menginisialisasi daily logger: {e_log_init}", flush=True)
+
+    # Cegah Windows masuk mode Sleep otomatis selama engine ANPR aktif (layar tetap boleh mati)
+    if _enable_windows_keep_awake():
+        print("[POWER] Windows Keep-Awake aktif (sistem tidak akan Sleep otomatis saat ANPR berjalan).", flush=True)
 
     # Jalankan background housekeeping worker (retensi snapshot & data)
     hk_cfg = settings_cfg.get("housekeeping") or cfg.get("housekeeping", {})
@@ -8677,6 +8970,7 @@ if __name__ == "__main__":
         print(f"Endpoint API : http://{bind_host}:{target_port}/get_plate")
         print(f"Housekeeping : http://{bind_host}:{target_port}/delete_image")
         print(f"Dashboard UI : http://{bind_host}:{target_port}/")
+        print(f"Log Mode     : {'VERBOSE' if is_verbose_log() else 'CLEAN (Anti-Spam)'} | Adaptive Idle CPU: {'ON' if adaptive_idle_enabled() else 'OFF'}")
         print("=======================================================\n", flush=True)
 
         srv = make_server(bind_host, target_port, MultiGateWSGIMiddleware(app, primary_gid, allowed_ips), threaded=True)
@@ -8720,6 +9014,7 @@ if __name__ == "__main__":
         print(f"Endpoint IN   : http://{bind_host}:{port_in}/get_plate")
         print(f"Endpoint OUT  : http://{bind_host}:{port_out}/get_plate")
         print(f"Dashboard URL : http://{bind_host}:{dash_port}")
+        print(f"Log Mode      : {'VERBOSE' if is_verbose_log() else 'CLEAN (Anti-Spam)'} | Adaptive Idle CPU: {'ON' if adaptive_idle_enabled() else 'OFF'} | RAM Mode: SHARED-MODEL (1 Proses)")
         print("=======================================================\n", flush=True)
 
         srv_dash = make_server(bind_host, dash_port, app, threaded=True)
