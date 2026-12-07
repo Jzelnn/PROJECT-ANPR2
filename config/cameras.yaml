@@ -1,25 +1,49 @@
-# ========================================================
-# Konfigurasi Kamera Multi-Gate ANPR Parking System
-# Target Platform: Windows / Ubuntu Mini PC (Debian)
-# ========================================================
+# ==============================================================================
+# KONFIGURASI KAMERA MULTI-GATE ANPR PARKING SYSTEM (MODE HEMAT RAM)
+# Target Platform: Windows / Ubuntu Linux Server
+# ==============================================================================
+# File ini dipakai oleh launcher `start_multi_gates_hemat_ram.bat` (atau
+# `python backend/app.py --config config/cameras.yaml`) untuk menjalankan
+# beberapa gate dalam SATU proses Python agar hemat RAM hingga ~45-50%.
+#
+# Catatan Kredensial:
+#   Username & password CCTV dibaca otomatis dari file `.env` (`RTSP_USER_IN`,
+#   `RTSP_PASS_IN`, `RTSP_USER_OUT`, `RTSP_PASS_OUT`) agar aman dari Git.
+# Catatan Ekspansi 4 Gate:
+#   Anda dapat menambahkan blok gate baru di bawah `gates:` (misal `GATE_3` port
+#   5002 & `GATE_4` port 5003) dengan format yang sama seperti `IN` dan `OUT`.
+# ==============================================================================
 
 gates:
+  # ----------------------------------------------------------------------------
+  # GATE 1: PINTU MASUK (Default Port 5000)
+  # ----------------------------------------------------------------------------
   IN:
     name: "Gate Masuk"
+    # Port REST API Parkour untuk Gate Masuk (Default: 5000, boleh diubah)
     port: 5000
+    # Daftar IP yang diizinkan: ["*"] = semua IP LAN | atau sebut IP tertentu mis. ["192.168.1.11"]
     allowed_ips: ["*"]
-    # Source dapat berupa:
-    # - RTSP stream: rtsp://${RTSP_USER}:${RTSP_PASS}@192.168.1.101:554/Streaming/Channels/101
-    # - Device webcam laptop: 0
-    # - File video pengujian: test/videos/test_car.mp4
+    # Sumber video kamera:
+    # - RTSP Hikvision : rtsp://USER:PASS@IP:554/Streaming/Channels/101 (101=HD, 102=Sub Stream ringan)
+    # - Webcam lokal   : 0
+    # - Video uji lokal: "test/videos/test_car.mp4"
     source: "rtsp://${RTSP_USER_IN:-admin}:${RTSP_PASS_IN:-CHANGE_ME}@192.168.110.64:554/Streaming/Channels/101"
+    # Kotak Area Deteksi ROI [y_min, x_min, y_max, x_max] skala 0.00 - 1.00 (Default: tengah 80%)
     roi: [0.10, 0.15, 0.90, 0.95]
+    # Batas frame rate decoding RTSP (Default: 25 FPS)
     fps_limit: 25
+    # Otomatis sambung ulang jika koneksi CCTV putus / PC bangun dari Sleep (Default: true)
     auto_reconnect: true
+    # Minimum confidence pengenalan plat (Rentang: 0.30 - 0.95 | Default: 0.70)
     min_confidence: 0.70
 
+  # ----------------------------------------------------------------------------
+  # GATE 2: PINTU KELUAR (Default Port 5001)
+  # ----------------------------------------------------------------------------
   OUT:
     name: "Gate Keluar"
+    # Port REST API Parkour untuk Gate Keluar (Default: 5001, boleh diubah)
     port: 5001
     allowed_ips: ["*"]
     source: "rtsp://${RTSP_USER_OUT:-userserver}:${RTSP_PASS_OUT:-CHANGE_ME}@192.168.110.8:554/Streaming/Channels/101"
@@ -28,24 +52,36 @@ gates:
     auto_reconnect: true
     min_confidence: 0.70
 
+# ------------------------------------------------------------------------------
+# PENGATURAN GLOBAL MULTI-GATE, LOGGING & HOUSEKEEPING
+# ------------------------------------------------------------------------------
 settings:
+  # Port Web Dashboard Monitoring gabungan untuk memantau semua gate sekaligus (Default: 5050)
   dashboard_port: 5050
-  worker_mode: "thread"  # 'thread' (shared-memory thread safety) atau 'process'
+
+  # Mode worker stream ("thread" direkomendasikan agar berbagi memori model AI)
+  worker_mode: "thread"
+
+  # Kunci thread-safe saat inferensi model AI (Default: true)
   inference_lock: true
+
+  # Format plat nomor: true = tanpa spasi "B2092TOH" (Default) | false = pakai spasi "B 2092 TOH"
   compact_plate: true
+
+  # Otomatis menyambungkan seluruh stream kamera saat aplikasi berjalan (Default: true)
   auto_start_all: true
 
-  # Pengaturan Logging Harian (Rolling 10 Hari)
+  # Pengaturan Logging Harian (Rolling 10 Hari: hari ke-11 otomatis hapus hari ke-1)
   logging:
     enabled: true
-    log_dir: "output/logs"
+    log_dir: "output/logs"     # Folder log (boleh diubah sesuai drive/partisi server)
     retention_days: 10
     console_echo: true
 
-  # Housekeeping Snapshot & Data Transaksi
+  # Pembersihan Otomatis Foto Snapshot Lama (Anti-Harddisk Penuh)
   housekeeping:
     enabled: true
     retention_days: 10
-    auto_delete_hours: 240
-    check_interval_minutes: 30
-    max_disk_mb: 5000
+    auto_delete_hours: 240     # 10 hari x 24 jam
+    check_interval_minutes: 30 # Cek tiap 30 menit
+    max_disk_mb: 5000          # Batas maksimal folder snapshot (5000 MB = 5 GB)

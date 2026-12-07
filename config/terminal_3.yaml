@@ -1,46 +1,84 @@
 # ==============================================================================
-# KONFIGURASI ANPR ENGINE - TERMINAL 3 (PORT 5002)
+# KONFIGURASI ANPR ENGINE - TERMINAL 3 (GATE 3 / PORT 5002)
 # Arsitektur: Single Binary Multi-Config
 # ==============================================================================
 # File ini digunakan untuk menjalankan service ANPR Terminal 3 secara mandiri.
-# Cara menjalankan:
+# Cara menjalankan manual:
 #   python backend/app.py --config config/terminal_3.yaml
+# Atau sekaligus 4 terminal lewat: start_4_terminals.bat
 #
-# Petunjuk untuk Tim Integrator / Parkour:
-# 1. Terminal 3 melayani transaksi pada port HTTP 5002.
+# Petunjuk untuk Tim Integrator / Teknisi Parkour:
+# 1. Terminal 3 melayani transaksi Gate 3 pada port HTTP 5002 (bisa diubah).
 # 2. Seluruh endpoint REST API standar ALPR Kit 2.9 aktif di port ini:
 #    - GET/POST http://<IP_ENGINE>:5002/get_plate    -> Baca plat nomor kendaraan
 #    - GET/POST http://<IP_ENGINE>:5002/get_image    -> Unduh/ambil file foto kendaraan
 #    - POST     http://<IP_ENGINE>:5002/delete_image -> Hapus foto setelah diarsip
-# 3. Ganti IP kamera (192.168.110.XX) & isi RTSP_USER_3 / RTSP_PASS_3 di file .env.
+# 3. WAJIB sebelum aktivasi Gate 3:
+#    - Ganti "192.168.110.XX" di baris `source:` dengan IP CCTV Gate 3 sebenarnya.
+#    - Isi `RTSP_USER_3` & `RTSP_PASS_3` di file `.env` di folder utama proyek.
 # ==============================================================================
+
 
 # ------------------------------------------------------------------------------
 # 1. IDENTITAS TERMINAL & PENGATURAN HTTP SERVICE
 # ------------------------------------------------------------------------------
+# ID unik terminal (huruf kapital, tanpa spasi; digunakan untuk penamaan folder & log).
 terminal_id: "TERMINAL_3"
+
+# Nama representatif gate/terminal untuk tampilan Dashboard dan catatan log.
 name: "Terminal 3 (Gate 3)"
+
+# Port HTTP listener REST API untuk Terminal 3.
+# Default: 5002 | Boleh diubah (mis. 5004, 8083) selama tidak bentrok dengan terminal lain.
+# PENTING: Samakan nilai port ini dengan pengaturan endpoint di Dispenser Parkour Gate 3.
 port: 5002
+
+# Bind host server:
+#   "0.0.0.0"   = Menerima request dari seluruh jaringan LAN / Parkour (Default)
+#   "127.0.0.1" = Hanya bisa diakses dari komputer ini sendiri
 host: "0.0.0.0"
+
+# Folder penyimpanan lokal untuk snapshot foto kendaraan hasil deteksi Terminal 3.
 capture_dir: "output/terminal_3"
 
 
 # ------------------------------------------------------------------------------
-# 2. SUMBER KAMERA CCTV (RTSP STREAM & SENSOR)
+# 2. SUMBER KAMERA CCTV (RTSP STREAM & DETEKSI)
 # ------------------------------------------------------------------------------
-# Ubah 192.168.110.XX ke IP CCTV Terminal 3 yang sebenarnya.
+# URL RTSP Stream Kamera CCTV Gate 3.
+# Format : rtsp://<username>:<password>@<ip_camera>:554/Streaming/Channels/<channel>
+# Pilihan Channel Hikvision:
+#   101 = Main Stream HD 1080p (Default PC/Server - paling tajam untuk OCR)
+#   102 = Sub Stream           (Lebih ringan untuk CPU rendah / jaringan lambat)
+# Catatan: Password dibaca otomatis dari variabel .env (`RTSP_USER_3`, `RTSP_PASS_3`).
+#          Jika password mengandung karakter khusus (#, $, @, *), engine otomatis menanganinya.
 source: "rtsp://${RTSP_USER_3:-admin}:${RTSP_PASS_3:-CHANGE_ME}@192.168.110.XX:554/Streaming/Channels/101"
 
-# Region of Interest (ROI) [ymin, xmin, ymax, xmax] dengan nilai normalisasi 0.0 s/d 1.0.
+# Area Deteksi / Region of Interest (ROI) dalam skala 0.00 s/d 1.00 (persentase layar):
+# Format urutan: [y_min (atas), x_min (kiri), y_max (bawah), x_max (kanan)]
+# Default: [0.10, 0.15, 0.90, 0.95] -> fokus 80% area tengah layar & mengabaikan tepi luar.
+# Tips: Ubah ke [0.0, 0.0, 1.0, 1.0] bila ingin mendeteksi seluruh area gambar kamera.
 roi: [0.10, 0.15, 0.90, 0.95]
+
+# Batas frame rate maksimal RTSP (Default: 25 FPS).
 fps_limit: 25
+
+# Otomatis menyambung ulang stream RTSP jika koneksi CCTV putus / PC bangun dari sleep.
+# Pilihan: true (Aktif, Default) | false (Nonaktif)
 auto_reconnect: true
+
+# Ambang batas kepercayaan (confidence) minimum plat nomor agar diterima:
+# Rentang: 0.30 - 0.95 | Default: 0.70 (70%). Makin tinggi makin ketat terhadap false-positive.
 min_confidence: 0.70
 
 
 # ------------------------------------------------------------------------------
 # 3. KEAMANAN & ALLOWLIST IP CLIENT
 # ------------------------------------------------------------------------------
+# Daftar IP yang diizinkan mengakses REST API Terminal 3:
+# - "*"           : Mengizinkan seluruh IP di LAN lokal (rekomendasi tahap uji / LAN terisolasi).
+# - "10.20.30.10" : Contoh IP Server/Dispenser Parkour jika ingin dibatasi ketat per IP.
+# - "127.0.0.1"   : Akses internal dari komputer engine itu sendiri.
 allowed_ips:
   - "*"
   - "10.20.30.10"
@@ -49,31 +87,59 @@ allowed_ips:
 
 
 # ------------------------------------------------------------------------------
-# 4. PENGATURAN LOGGING & RETENSI BERKALA (ROLLING 10 HARI)
+# 4. PENGATURAN LOGGING HARIAN (ROLLING 10 HARI)
 # ------------------------------------------------------------------------------
+# Menghasilkan file log harian (anpr_terminal_3_YYYY-MM-DD.log).
+# Aturan rolling: hari ke-1 s/d ke-10 tersimpan, saat hari ke-11 tiba hari ke-1 dihapus otomatis.
 logging:
+  # true = Aktifkan perekaman log ke file (Default) | false = Tidak simpan file log
   enabled: true
+
+  # Lokasi folder penyimpanan log harian (boleh diubah ke path lain, mis. D:/logs/terminal_3)
   log_dir: "output/terminal_3/logs"
+
+  # Lama penyimpanan file log sebelum dihapus otomatis (Default: 10 hari)
   retention_days: 10
+
+  # true = Tampilkan log di jendela terminal/CMD sekaligus simpan ke file (Default)
   console_echo: true
 
 
 # ------------------------------------------------------------------------------
-# 5. HOUSEKEEPING & MANAJEMEN PENYIMPANAN DISK (AUTO-CLEANER)
+# 5. HOUSEKEEPING & MANAJEMEN PENYIMPANAN DISK (ANTI STORAGE PENUH)
 # ------------------------------------------------------------------------------
+# Pembersihan otomatis foto snapshot lama di folder `output/terminal_3`
+# agar harddisk/SSD tidak pernah penuh meskipun Parkour tidak memanggil /delete_image.
 housekeeping:
+  # true = Pembersihan otomatis aktif di background (Default) | false = Nonaktif
   enabled: true
+
+  # Batas umur maksimal file snapshot disimpan (Default: 10 hari = 240 jam)
   retention_days: 10
   auto_delete_hours: 240
+
+  # Interval pengecekan kebersihan disk otomatis dalam menit (Default: 30 menit)
   check_interval_minutes: 30
+
+  # Batas kapasitas maksimum folder ini dalam MegaBytes (Default: 5000 MB = 5 GB).
+  # Jika melebihi batas ini, file terlama langsung dihapus otomatis.
   max_disk_mb: 5000
 
 
 # ------------------------------------------------------------------------------
-# 6. PENGATURAN RUNTIME INFERENSI & ENGINE
+# 6. PENGATURAN RUNTIME INFERENSI & FORMAT PLAT
 # ------------------------------------------------------------------------------
 settings:
+  # Mode worker pipeline stream: "thread" (Default & optimal untuk multi-kamera)
   worker_mode: "thread"
+
+  # Kunci sinkronisasi inferensi AI agar aman dari tabrakan antar-thread (Default: true)
   inference_lock: true
+
+  # Format hasil plat yang dikirim ke Parkour:
+  #   true  = Tanpa spasi, misal "B2092TOH" (Default standar Parkour)
+  #   false = Pakai spasi, misal "B 2092 TOH"
   compact_plate: true
+
+  # Otomatis menyambungkan stream kamera saat engine mulai berjalan (Default: true)
   auto_start_all: true
