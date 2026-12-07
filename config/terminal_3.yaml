@@ -1,0 +1,79 @@
+# ==============================================================================
+# KONFIGURASI ANPR ENGINE - TERMINAL 3 (PORT 5002)
+# Arsitektur: Single Binary Multi-Config
+# ==============================================================================
+# File ini digunakan untuk menjalankan service ANPR Terminal 3 secara mandiri.
+# Cara menjalankan:
+#   python backend/app.py --config config/terminal_3.yaml
+#
+# Petunjuk untuk Tim Integrator / Parkour:
+# 1. Terminal 3 melayani transaksi pada port HTTP 5002.
+# 2. Seluruh endpoint REST API standar ALPR Kit 2.9 aktif di port ini:
+#    - GET/POST http://<IP_ENGINE>:5002/get_plate    -> Baca plat nomor kendaraan
+#    - GET/POST http://<IP_ENGINE>:5002/get_image    -> Unduh/ambil file foto kendaraan
+#    - POST     http://<IP_ENGINE>:5002/delete_image -> Hapus foto setelah diarsip
+# 3. Ganti IP kamera (192.168.110.XX) & isi RTSP_USER_3 / RTSP_PASS_3 di file .env.
+# ==============================================================================
+
+# ------------------------------------------------------------------------------
+# 1. IDENTITAS TERMINAL & PENGATURAN HTTP SERVICE
+# ------------------------------------------------------------------------------
+terminal_id: "TERMINAL_3"
+name: "Terminal 3 (Gate 3)"
+port: 5002
+host: "0.0.0.0"
+capture_dir: "output/terminal_3"
+
+
+# ------------------------------------------------------------------------------
+# 2. SUMBER KAMERA CCTV (RTSP STREAM & SENSOR)
+# ------------------------------------------------------------------------------
+# Ubah 192.168.110.XX ke IP CCTV Terminal 3 yang sebenarnya.
+source: "rtsp://${RTSP_USER_3:-admin}:${RTSP_PASS_3:-CHANGE_ME}@192.168.110.XX:554/Streaming/Channels/101"
+
+# Region of Interest (ROI) [ymin, xmin, ymax, xmax] dengan nilai normalisasi 0.0 s/d 1.0.
+roi: [0.10, 0.15, 0.90, 0.95]
+fps_limit: 25
+auto_reconnect: true
+min_confidence: 0.70
+
+
+# ------------------------------------------------------------------------------
+# 3. KEAMANAN & ALLOWLIST IP CLIENT
+# ------------------------------------------------------------------------------
+allowed_ips:
+  - "*"
+  - "10.20.30.10"
+  - "127.0.0.1"
+  - "localhost"
+
+
+# ------------------------------------------------------------------------------
+# 4. PENGATURAN LOGGING & RETENSI BERKALA (ROLLING 10 HARI)
+# ------------------------------------------------------------------------------
+logging:
+  enabled: true
+  log_dir: "output/terminal_3/logs"
+  retention_days: 10
+  console_echo: true
+
+
+# ------------------------------------------------------------------------------
+# 5. HOUSEKEEPING & MANAJEMEN PENYIMPANAN DISK (AUTO-CLEANER)
+# ------------------------------------------------------------------------------
+housekeeping:
+  enabled: true
+  retention_days: 10
+  auto_delete_hours: 240
+  check_interval_minutes: 30
+  max_disk_mb: 5000
+
+
+# ------------------------------------------------------------------------------
+# 6. PENGATURAN RUNTIME INFERENSI & ENGINE
+# ------------------------------------------------------------------------------
+settings:
+  worker_mode: "thread"
+  inference_lock: true
+  compact_plate: true
+  auto_start_all: true

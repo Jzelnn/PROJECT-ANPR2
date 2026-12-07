@@ -37,6 +37,8 @@ echo.
 
 set ANPR_BIND_HOST=0.0.0.0
 set ANPR_AUTH_DISABLED=1
+set ANPR_IMG_SIZE=640
+set ANPR_VEHICLE_STREAM_IMGSZ=640
 
 "%PYTHON_EXE%" backend\app.py --config "%CONFIG_FILE%"
 if errorlevel 1 (

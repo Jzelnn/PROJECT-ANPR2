@@ -8977,42 +8977,37 @@ if __name__ == "__main__":
         srv.serve_forever()
 
     else:
-        # Multi-Gate Mode (Legacy Multi-Port: IN, OUT, Dashboard)
+        # Multi-Gate Mode (Dinamis Multi-Port: mendukung 2, 3, 4+ gate dari gates_cfg + Dashboard)
         dash_port = int(settings_cfg.get("dashboard_port", 5050))
-        port_in = int(gates_cfg.get("IN", {}).get("port", 5000))
-        port_out = int(gates_cfg.get("OUT", {}).get("port", 5001))
-        allowed_in = gates_cfg.get("IN", {}).get("allowed_ips", [])
-        allowed_out = gates_cfg.get("OUT", {}).get("allowed_ips", [])
+        default_ports = {"IN": 5000, "OUT": 5001, "GATE_3": 5002, "TERMINAL_3": 5002, "GATE_4": 5003, "TERMINAL_4": 5003}
+        gate_summary_lines = []
 
-        try:
-            srv_in = make_server(bind_host, port_in, MultiGateWSGIMiddleware(app, "IN", allowed_in), threaded=True)
-            t_in = threading.Thread(target=srv_in.serve_forever, daemon=True, name="Listener_IN_5000")
-            t_in.start()
-            print(f"[STARTUP] Listener Gate IN  aktif di http://{bind_host}:{port_in}")
-        except Exception as e_in:
-            print(f"[WARN] Gagal binding port IN {port_in}: {e_in}")
+        for idx_g, (gid_raw, ginfo) in enumerate(gates_cfg.items()):
+            gid = str(gid_raw).upper().strip()
+            g_port = int((ginfo or {}).get("port") or default_ports.get(gid, 5000 + idx_g))
+            g_allowed = (ginfo or {}).get("allowed_ips", [])
+            g_ips_str = str(g_allowed) if g_allowed else "EMPTY [REMOTE BLOCKED BY DEFAULT]"
 
-        try:
-            srv_out = make_server(bind_host, port_out, MultiGateWSGIMiddleware(app, "OUT", allowed_out), threaded=True)
-            t_out = threading.Thread(target=srv_out.serve_forever, daemon=True, name="Listener_OUT_5001")
-            t_out.start()
-            print(f"[STARTUP] Listener Gate OUT aktif di http://{bind_host}:{port_out}")
-        except Exception as e_out:
-            print(f"[WARN] Gagal binding port OUT {port_out}: {e_out}")
+            try:
+                srv_gate = make_server(bind_host, g_port, MultiGateWSGIMiddleware(app, gid, g_allowed), threaded=True)
+                t_gate = threading.Thread(target=srv_gate.serve_forever, daemon=True, name=f"Listener_{gid}_{g_port}")
+                t_gate.start()
+                print(f"[STARTUP] Listener Gate {gid:<4} aktif di http://{bind_host}:{g_port}")
+            except Exception as e_gate:
+                print(f"[WARN] Gagal binding port {gid} {g_port}: {e_gate}")
 
-        in_ips_str = str(allowed_in) if allowed_in else "EMPTY [REMOTE BLOCKED BY DEFAULT]"
-        out_ips_str = str(allowed_out) if allowed_out else "EMPTY [REMOTE BLOCKED BY DEFAULT]"
+            gate_summary_lines.append((gid, g_port, g_ips_str))
 
         print("\n=======================================================")
         print(f"ANPR Multi-Camera Parking Engine")
         print(f"Branch       : {git_branch} | Commit: {commit_sha}")
-        print(f"Mode         : MULTI-GATE (Dedicated Multi-Port)")
+        print(f"Mode         : MULTI-GATE ({len(gate_summary_lines)} Kamera, Dedicated Multi-Port)")
         print(f"Bind Host    : {bind_host} | Auth: {auth_stat}")
-        print(f"Listener IN   (Port {port_in}) -> Allowed IPs: {in_ips_str}")
-        print(f"Listener OUT  (Port {port_out}) -> Allowed IPs: {out_ips_str}")
+        for gid, g_port, g_ips_str in gate_summary_lines:
+            print(f"Listener {gid:<4} (Port {g_port}) -> Allowed IPs: {g_ips_str}")
         print(f"Dashboard UI  (Port {dash_port}) -> Auth Required: {'NO' if _is_auth_disabled() else 'YES'}")
-        print(f"Endpoint IN   : http://{bind_host}:{port_in}/get_plate")
-        print(f"Endpoint OUT  : http://{bind_host}:{port_out}/get_plate")
+        for gid, g_port, _ in gate_summary_lines:
+            print(f"Endpoint {gid:<4} : http://{bind_host}:{g_port}/get_plate")
         print(f"Dashboard URL : http://{bind_host}:{dash_port}")
         print(f"Log Mode      : {'VERBOSE' if is_verbose_log() else 'CLEAN (Anti-Spam)'} | Adaptive Idle CPU: {'ON' if adaptive_idle_enabled() else 'OFF'} | RAM Mode: SHARED-MODEL (1 Proses)")
         print("=======================================================\n", flush=True)

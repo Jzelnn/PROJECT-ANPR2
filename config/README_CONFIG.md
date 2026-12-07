@@ -13,6 +13,8 @@ Teknisi cukup mengedit file konfigurasi tanpa perlu menyentuh kode Python (`back
 | `.env` *(salin dari `.env.example`)* | Kredensial CCTV, mode kerja (`Stream` / `Adaptive Idle`), resolusi AI (`640`/`384`), format plat, debug, dan performa CPU. |
 | `config/terminal_1.yaml` | Konfigurasi **Terminal 1 (Gate Masuk — Port 5000)**: IP kamera, ROI, folder snapshot, folder log harian, dan housekeeping 10 hari. |
 | `config/terminal_2.yaml` | Konfigurasi **Terminal 2 (Gate Keluar — Port 5001)**: IP kamera, ROI, folder snapshot, folder log harian, dan housekeeping 10 hari. |
+| `config/terminal_3.yaml` | Konfigurasi **Terminal 3 (Gate 3 — Port 5002)**: IP kamera, ROI, folder snapshot, folder log harian, dan housekeeping 10 hari. |
+| `config/terminal_4.yaml` | Konfigurasi **Terminal 4 (Gate 4 — Port 5003)**: IP kamera, ROI, folder snapshot, folder log harian, dan housekeeping 10 hari. |
 | `config/cameras.yaml` | Konfigurasi **Mode 1 Proses Hemat RAM** (Gate Masuk `:5000` + Gate Keluar `:5001` + Dashboard `:5050`). |
 
 ---

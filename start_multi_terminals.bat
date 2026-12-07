@@ -37,6 +37,14 @@ echo.
 
 set ANPR_BIND_HOST=0.0.0.0
 set ANPR_AUTH_DISABLED=1
+set ANPR_LOG_VERBOSE=0
+set ANPR_ADAPTIVE_IDLE=1
+set ANPR_IDLE_POLL_SEC=0.50
+set ANPR_STREAM_FRAME_SKIP=2
+set ANPR_TORCH_THREADS=2
+set OPENCV_NUM_THREADS=1
+set ANPR_IMG_SIZE=640
+set ANPR_VEHICLE_STREAM_IMGSZ=640
 
 echo Memulai Terminal 1 (Port 5000)...
 start "ANPR - Terminal 1 (Port 5000)" cmd /k ""%PYTHON_EXE%" backend\app.py --config config\terminal_1.yaml"
