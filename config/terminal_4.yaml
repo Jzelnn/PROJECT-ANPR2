@@ -13,9 +13,9 @@
 #    - GET/POST http://<IP_ENGINE>:5003/get_plate    -> Baca plat nomor kendaraan
 #    - GET/POST http://<IP_ENGINE>:5003/get_image    -> Unduh/ambil file foto kendaraan
 #    - POST     http://<IP_ENGINE>:5003/delete_image -> Hapus foto setelah diarsip
-# 3. WAJIB sebelum aktivasi Gate 4:
-#    - Ganti "192.168.110.YY" di baris `source:` dengan IP CCTV Gate 4 sebenarnya.
-#    - Isi `RTSP_USER_4` & `RTSP_PASS_4` di file `.env` di folder utama proyek.
+# 3. WAJIB sebelum aktivasi Gate 4 (cukup edit file YAML ini saja, tanpa sentuh .env):
+#    - Pastikan `port:` sesuai Gate 4 (Default: 5003).
+#    - Isi `camera.ip`, `camera.username`, dan `camera.password` sesuai CCTV Gate 4.
 # ==============================================================================
 
 
@@ -43,16 +43,19 @@ capture_dir: "output/terminal_4"
 
 
 # ------------------------------------------------------------------------------
-# 2. SUMBER KAMERA CCTV (RTSP STREAM & DETEKSI)
+# 2. SUMBER KAMERA CCTV (ISI IP, USERNAME & PASSWORD DI SINI SAJA)
 # ------------------------------------------------------------------------------
-# URL RTSP Stream Kamera CCTV Gate 4.
-# Format : rtsp://<username>:<password>@<ip_camera>:554/Streaming/Channels/<channel>
-# Pilihan Channel Hikvision:
-#   101 = Main Stream HD 1080p (Default PC/Server - paling tajam untuk OCR)
-#   102 = Sub Stream           (Lebih ringan untuk CPU rendah / jaringan lambat)
-# Catatan: Password dibaca otomatis dari variabel .env (`RTSP_USER_4`, `RTSP_PASS_4`).
-#          Jika password mengandung karakter khusus (#, $, @, *), engine otomatis menanganinya.
-source: "rtsp://${RTSP_USER_4:-admin}:${RTSP_PASS_4:-CHANGE_ME}@192.168.110.YY:554/Streaming/Channels/101"
+# Semua pengaturan kamera Gate 4 cukup diisi di file ini (tidak perlu edit .env).
+# Catatan keamanan Git: di repo, biarkan password sebagai "CHANGE_ME", atau simpan
+# salinan lokal dengan nama `config/terminal_4.local.yaml` agar tidak ikut ter-commit.
+camera:
+  ip: "192.168.110.YY"
+  username: "admin"
+  password: "CHANGE_ME"
+  channel: 101            # 101 = Main Stream HD 1080p (PC) | 102 = Sub Stream (ringan)
+  rtsp_port: 554
+# (Opsional jika ingin pakai video uji/webcam, hapus/komentari blok `camera:` lalu isi `source:`):
+# source: "test/videos/test_car.mp4"
 
 # Area Deteksi / Region of Interest (ROI) dalam skala 0.00 s/d 1.00 (persentase layar):
 # Format urutan: [y_min (atas), x_min (kiri), y_max (bawah), x_max (kanan)]

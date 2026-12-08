@@ -36,13 +36,19 @@ capture_dir: "output/terminal_1"
 
 
 # ------------------------------------------------------------------------------
-# 2. SUMBER KAMERA CCTV (RTSP STREAM & SENSOR)
+# 2. SUMBER KAMERA CCTV (ISI IP, USERNAME & PASSWORD DI SINI SAJA)
 # ------------------------------------------------------------------------------
-# URL RTSP Stream Kamera CCTV Gate Masuk.
-# Format: rtsp://<username>:<password>@<ip_camera>:<port_rtsp>/<stream_path>
-# Catatan: Kamera Hikvision IP 192.168.110.64, Main Stream Channel 101.
-# Jika ada karakter khusus (#, $, @), engine sudah dilengkapi auto-encoding.
-source: "rtsp://${RTSP_USER_IN:-admin}:${RTSP_PASS_IN:-CHANGE_ME}@192.168.110.64:554/Streaming/Channels/101"
+# Semua pengaturan kamera Gate Masuk cukup diisi di file ini (tidak perlu edit .env).
+# Catatan keamanan Git: di repo, biarkan password sebagai "CHANGE_ME", atau simpan
+# salinan lokal dengan nama `config/terminal_1.local.yaml` agar tidak ikut ter-commit.
+camera:
+  ip: "192.168.110.64"
+  username: "admin"
+  password: "CHANGE_ME"
+  channel: 101            # 101 = Main Stream HD 1080p (PC) | 102 = Sub Stream (ringan)
+  rtsp_port: 554
+# (Opsional jika ingin pakai video uji/webcam, hapus/komentari blok `camera:` lalu isi `source:`):
+# source: "test/videos/test_car.mp4"
 
 # Region of Interest (ROI) [ymin, xmin, ymax, xmax] dengan nilai normalisasi 0.0 s/d 1.0.
 # Membatasi area deteksi visual agar fokus pada lajur Gate Masuk dan mengabaikan objek luar.

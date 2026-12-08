@@ -10,12 +10,12 @@ Teknisi cukup mengedit file konfigurasi tanpa perlu menyentuh kode Python (`back
 
 | File | Kegunaan |
 | :--- | :--- |
-| `.env` *(salin dari `.env.example`)* | Kredensial CCTV, mode kerja (`Stream` / `Adaptive Idle`), resolusi AI (`640`/`384`), format plat, debug, dan performa CPU. |
-| `config/terminal_1.yaml` | Konfigurasi **Terminal 1 (Gate Masuk — Port 5000)**: IP kamera, ROI, folder snapshot, folder log harian, dan housekeeping 10 hari. |
-| `config/terminal_2.yaml` | Konfigurasi **Terminal 2 (Gate Keluar — Port 5001)**: IP kamera, ROI, folder snapshot, folder log harian, dan housekeeping 10 hari. |
-| `config/terminal_3.yaml` | Konfigurasi **Terminal 3 (Gate 3 — Port 5002)**: IP kamera, ROI, folder snapshot, folder log harian, dan housekeeping 10 hari. |
-| `config/terminal_4.yaml` | Konfigurasi **Terminal 4 (Gate 4 — Port 5003)**: IP kamera, ROI, folder snapshot, folder log harian, dan housekeeping 10 hari. |
-| `config/cameras.yaml` | Konfigurasi **Mode 1 Proses Hemat RAM** (Gate Masuk `:5000` + Gate Keluar `:5001` + Dashboard `:5050`). |
+| `.env` *(salin dari `.env.example`)* | Pengaturan global AI & sistem (`Adaptive Idle`, resolusi AI `640`/`384`, format plat, debug, performa CPU). **Tidak perlu diubah** saat tambah kamera. |
+| `config/terminal_1.yaml` | Konfigurasi **Terminal 1 (Gate Masuk — Port 5000)**: IP kamera, username, password, port, ROI, folder snapshot, log harian, dan housekeeping. |
+| `config/terminal_2.yaml` | Konfigurasi **Terminal 2 (Gate Keluar — Port 5001)**: IP kamera, username, password, port, ROI, folder snapshot, log harian, dan housekeeping. |
+| `config/terminal_3.yaml` | Konfigurasi **Terminal 3 (Gate 3 — Port 5002)**: IP kamera, username, password, port, ROI, folder snapshot, log harian, dan housekeeping. |
+| `config/terminal_4.yaml` | Konfigurasi **Terminal 4 (Gate 4 — Port 5003)**: IP kamera, username, password, port, ROI, folder snapshot, log harian, dan housekeeping. |
+| `config/cameras.yaml` | Konfigurasi **Mode 1 Proses Hemat RAM** (Gate Masuk `:5000` + Gate Keluar `:5001` + Dashboard `:5050`, termasuk IP/user/password masing-masing). |
 
 ---
 
@@ -56,14 +56,30 @@ ANPR_AUTO_START_GATES=0
 
 ## 3. Kamus Lengkap Parameter `.env` (Default & Pilihan Nilai)
 
-### A. Kamera CCTV (RTSP / Hikvision)
+### A. Kamera CCTV & Port (Diatur di 1 File YAML Per-Terminal)
+Teknisi cukup membuka **1 file YAML** (misal `config/terminal_3.yaml` atau salinan amannya `config/terminal_3.local.yaml`) lalu isi 4 kolom utama berikut:
+
+```yaml
+port: 5002
+
+camera:
+  ip: "192.168.110.64"
+  username: "admin"
+  password: "PasswordKamera"
+  channel: 101      # 101 = Main Stream HD 1080p (PC) | 102 = Sub Stream (ringan)
+  rtsp_port: 554
+```
+
 | Parameter | Default | Pilihan / Format | Keterangan |
 | :--- | :--- | :--- | :--- |
-| `ANPR_CCTV_USER` / `RTSP_USER_IN` | `admin` | Teks username | Username login CCTV Gate Masuk (`RTSP_USER_OUT` default: `userserver`). |
-| `ANPR_CCTV_PASSWORD` / `RTSP_PASS_IN` | *(isi lokal)* | Bungkus `'...'` bila ada `*`, `#`, `$` | Password login CCTV. Jangan pernah di-commit ke Git. |
-| `ANPR_CCTV_STREAM_URL` | *(sesuai lokasi)* | `.../Channels/101` atau `.../Channels/102` | **`101`** = Main Stream HD 1080p *(Default PC — paling tajam untuk OCR)*.<br>**`102`** = Sub Stream *(Default Raspi — ringan 28 FPS & anti-pecah H.264)*. |
-| `ANPR_AUTO_START_CCTV` | **`1`** | `1` / `0` | **`1`** = Stream otomatis jalan saat boot.<br>**`0`** = Tidak auto-start saat boot (manual). |
-| `ANPR_AUTO_START_GATES` | **`1`** | `1` / `0` | **`1`** = Semua gate di `config/*.yaml` otomatis menyambung.<br>**`0`** = Gate diam saat start. |
+| `port` *(YAML)* | `5000`..`5003` | Angka port bebas | Port HTTP REST API terminal tersebut (samakan di Dispenser Parkour). |
+| `camera.ip` *(YAML)* | *(IP kamera)* | IPv4 kamera | IP kamera Hikvision CCTV (misal `192.168.110.64`). |
+| `camera.username` *(YAML)* | `admin` / `userserver` | Teks username | Username login CCTV kamera tersebut. |
+| `camera.password` *(YAML)* | *(isi lokal)* | String password | Password login CCTV kamera tersebut (jangan commit password asli ke Git). |
+| `camera.channel` *(YAML)* | **`101`** | `101` / `102` | **`101`** = Main Stream HD 1080p *(Default PC)*, **`102`** = Sub Stream *(ringan)*. |
+| `ANPR_CCTV_STREAM_URL` *(`.env`)* | *(kosong)* | URL RTSP penuh | Hanya dipakai bila menjalankan 1 kamera **tanpa file YAML** (misal Raspberry Pi). |
+| `ANPR_AUTO_START_CCTV` *(`.env`)* | **`1`** | `1` / `0` | **`1`** = Stream otomatis jalan saat boot.<br>**`0`** = Tidak auto-start saat boot (manual). |
+| `ANPR_AUTO_START_GATES` *(`.env`)* | **`1`** | `1` / `0` | **`1`** = Semua gate di `config/*.yaml` otomatis menyambung.<br>**`0`** = Gate diam saat start. |
 
 ### B. Area Deteksi / ROI (Kotak Biru)
 Skala normalisasi **`0.00` s/d `1.00`** (`0.00` = tepi paling atas/kiri, `1.00` = tepi paling bawah/kanan). Syarat wajib: `YMIN < YMAX` dan `XMIN < XMAX`. Isi `0.00` s/d `1.00` untuk mendeteksi seluruh layar.

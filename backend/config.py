@@ -118,11 +118,97 @@ def _expand_env_vars(text: str) -> str:
     return re.sub(r"\$\{([^}]+)\}", _repl, text)
 
 
+def _resolve_yaml_camera_source(cam_info, primary_dict, fallback_dict=None, default_source=""):
+    """Menentukan URL stream kamera dari `source:` eksplisit atau kolom terstruktur (`ip`, `username`, `password`, `channel`, `rtsp_port`)."""
+    cam_info = cam_info if isinstance(cam_info, dict) else {}
+    primary_dict = primary_dict if isinstance(primary_dict, dict) else {}
+    fallback_dict = fallback_dict if isinstance(fallback_dict, dict) else {}
+
+    explicit_source = cam_info.get("source")
+    if explicit_source in (None, ""):
+        explicit_source = primary_dict.get("source")
+    if explicit_source in (None, ""):
+        explicit_source = fallback_dict.get("source")
+    if explicit_source not in (None, ""):
+        return explicit_source
+
+    cam_ip = (
+        cam_info.get("ip")
+        or cam_info.get("camera_ip")
+        or primary_dict.get("camera_ip")
+        or primary_dict.get("ip")
+        or fallback_dict.get("camera_ip")
+        or fallback_dict.get("ip")
+    )
+    if cam_ip is not None and str(cam_ip).strip():
+        ip_str = str(cam_ip).strip()
+        if "username" in cam_info:
+            raw_user = cam_info.get("username")
+        elif "username" in primary_dict:
+            raw_user = primary_dict.get("username")
+        elif "camera_user" in primary_dict:
+            raw_user = primary_dict.get("camera_user")
+        elif "username" in fallback_dict:
+            raw_user = fallback_dict.get("username")
+        else:
+            raw_user = fallback_dict.get("camera_user", "admin")
+        user_str = "" if raw_user is None else str(raw_user).strip()
+
+        if "password" in cam_info:
+            raw_pwd = cam_info.get("password")
+        elif "password" in primary_dict:
+            raw_pwd = primary_dict.get("password")
+        elif "camera_password" in primary_dict:
+            raw_pwd = primary_dict.get("camera_password")
+        elif "password" in fallback_dict:
+            raw_pwd = fallback_dict.get("password")
+        else:
+            raw_pwd = fallback_dict.get("camera_password", "")
+        pwd_str = "" if raw_pwd is None else str(raw_pwd).strip()
+
+        raw_rtsp_port = (
+            cam_info.get("rtsp_port")
+            or cam_info.get("port")
+            or primary_dict.get("rtsp_port")
+            or fallback_dict.get("rtsp_port")
+            or 554
+        )
+        rtsp_port = int(raw_rtsp_port)
+
+        raw_channel = (
+            cam_info.get("channel")
+            or primary_dict.get("channel")
+            or primary_dict.get("stream_channel")
+            or fallback_dict.get("channel")
+            or "101"
+        )
+        channel_str = str(raw_channel).strip()
+        raw_path = (
+            cam_info.get("path")
+            or cam_info.get("stream_path")
+            or primary_dict.get("stream_path")
+            or f"/Streaming/Channels/{channel_str}"
+        )
+        stream_path = str(raw_path).strip()
+        if not stream_path.startswith("/"):
+            stream_path = "/" + stream_path
+
+        if user_str and pwd_str:
+            auth_part = f"{user_str}:{pwd_str}@"
+        elif user_str:
+            auth_part = f"{user_str}@"
+        else:
+            auth_part = ""
+        return f"rtsp://{auth_part}{ip_str}:{rtsp_port}{stream_path}"
+
+    return default_source
+
+
 def load_cameras_config():
     """
     Memuat konfigurasi ANPR:
-    1. Single Terminal Mode (1 Binary Multi-Config, misal terminal_1.yaml -> Port 8081 -> IP Cam 1)
-    2. Multi-Gate Mode (Legacy Multi-Port, misal Port 5000 IN & Port 5001 OUT)
+    1. Single Terminal Mode (1 Binary Multi-Config, misal terminal_1.yaml -> Port 5000 -> IP Cam 1)
+    2. Multi-Gate Mode (Mode 1 proses multi-port, misal Port 5000 IN & Port 5001 OUT)
     Mendukung CLI argumen (--config / -c), env ANPR_CONFIG_FILE, atau fallback.
     """
     import yaml
@@ -146,7 +232,15 @@ def load_cameras_config():
         custom_config = Path(os.environ["ANPR_CONFIG_FILE"].strip())
 
     if custom_config:
-        if custom_config.is_file():
+        local_override = (
+            custom_config.with_name(f"{custom_config.stem}.local{custom_config.suffix}")
+            if not custom_config.name.endswith(".local.yaml")
+            else None
+        )
+        if local_override is not None and local_override.is_file():
+            target_path = local_override
+            print(f"[CONFIG] Memuat override lokal dari: {target_path}")
+        elif custom_config.is_file():
             target_path = custom_config
             print(f"[CONFIG] Memuat konfigurasi kustom dari: {target_path}")
         else:
@@ -164,8 +258,8 @@ def load_cameras_config():
                 # 1. Kasus konfigurasi direct Single Terminal / Single Gate
                 # Format:
                 # terminal_id: TERMINAL_1
-                # port: 8081
-                # source: rtsp://...
+                # port: 5000
+                # camera: { ip: ..., username: ..., password: ... } (atau source: rtsp://...)
                 is_single_terminal = (
                     "terminal_id" in data or
                     "terminal" in data or
@@ -192,13 +286,15 @@ def load_cameras_config():
                     )
                     host = term_data.get("host") or term_data.get("bind_host") or data.get("host") or data.get("bind_host") or os.environ.get("ANPR_BIND_HOST", "0.0.0.0")
 
-                    cam_info = term_data.get("camera") if isinstance(term_data.get("camera"), dict) else {}
-                    source = (
-                        cam_info.get("source") or
-                        term_data.get("source") or
-                        data.get("source") or
-                        os.environ.get("ANPR_CCTV_STREAM_URL", "").strip() or
-                        "test/videos/test_car.mp4"
+                    cam_info = term_data.get("camera") if isinstance(term_data.get("camera"), dict) else (
+                        data.get("camera") if isinstance(data.get("camera"), dict) else {}
+                    )
+                    fallback_env_url = os.environ.get("ANPR_CCTV_STREAM_URL", "").strip() or "test/videos/test_car.mp4"
+                    source = _resolve_yaml_camera_source(
+                        cam_info,
+                        term_data,
+                        data,
+                        default_source=fallback_env_url,
                     )
                     roi = cam_info.get("roi") or term_data.get("roi") or data.get("roi") or [0.10, 0.15, 0.90, 0.95]
                     fps_limit = cam_info.get("fps_limit") or term_data.get("fps_limit") or data.get("fps_limit") or 25
@@ -264,6 +360,12 @@ def load_cameras_config():
                     for gid, ginfo in gates.items():
                         if not isinstance(ginfo, dict):
                             continue
+                        g_cam = ginfo.get("camera") if isinstance(ginfo.get("camera"), dict) else {}
+                        ginfo["source"] = _resolve_yaml_camera_source(
+                            g_cam,
+                            ginfo,
+                            default_source="test/videos/test_car.mp4",
+                        )
                         if "port" not in ginfo:
                             if gid.upper() == "IN":
                                 ginfo["port"] = int(os.environ.get("ANPR_GATE_IN_PORT", "5000"))
