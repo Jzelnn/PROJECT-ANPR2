@@ -3064,17 +3064,37 @@ def rapidocr_read_plate(plate_crop, return_all=False, allow_full_det=True):
                 res_rec, _ = _rapid_engine(inp, use_det=False, use_cls=False, use_rec=True)
                 if not res_rec:
                     continue
-                for r in res_rec:
-                    if r and len(r) >= 2:
-                        txt_cand = str(r[0]).strip().upper()
-                        cnf_cand = float(r[1])
-                        if txt_cand and cnf_cand >= 0.20 and not is_tax_date(txt_cand):
-                            if txt_cand not in all_raw_texts:
-                                all_raw_texts.append(txt_cand)
-                            parsed = refine_indonesian_plate("", txt_cand, [txt_cand])
-                            is_v = bool(parsed) and is_valid_indonesian_plate_structure(parsed)[0]
-                            if (is_v and cnf_cand >= best_conf) or (not best_text and cnf_cand > best_conf):
-                                best_text, best_conf = txt_cand, cnf_cand
+                # Tangani variasi format output RapidOCR: flat (text, conf), list 2-tuple, atau 3-tuple (box, text, conf)
+                if (
+                    isinstance(res_rec, (list, tuple))
+                    and len(res_rec) == 2
+                    and isinstance(res_rec[0], str)
+                    and isinstance(res_rec[1], (int, float))
+                ):
+                    rec_items = [res_rec]
+                else:
+                    rec_items = res_rec
+                for r in rec_items:
+                    if not isinstance(r, (list, tuple)):
+                        continue
+                    if len(r) >= 3:
+                        raw_txt, raw_cnf = r[1], r[2]
+                    elif len(r) == 2:
+                        raw_txt, raw_cnf = r[0], r[1]
+                    else:
+                        continue
+                    try:
+                        cnf_cand = float(raw_cnf)
+                    except (TypeError, ValueError):
+                        continue
+                    txt_cand = str(raw_txt).strip().upper()
+                    if txt_cand and cnf_cand >= 0.20 and not is_tax_date(txt_cand):
+                        if txt_cand not in all_raw_texts:
+                            all_raw_texts.append(txt_cand)
+                        parsed = refine_indonesian_plate("", txt_cand, [txt_cand])
+                        is_v = bool(parsed) and is_valid_indonesian_plate_structure(parsed)[0]
+                        if (is_v and cnf_cand >= best_conf) or (not best_text and cnf_cand > best_conf):
+                            best_text, best_conf = txt_cand, cnf_cand
                 if best_text and is_valid_indonesian_plate_structure(refine_indonesian_plate("", best_text, all_raw_texts))[0]:
                     break
 
@@ -3103,8 +3123,12 @@ def rapidocr_read_plate(plate_crop, return_all=False, allow_full_det=True):
                 if res_det:
                     det_items = []
                     for item in res_det:
-                        if item and len(item) >= 3:
-                            box_pts, txt_d, cnf_d = item[0], str(item[1]).strip().upper(), float(item[2])
+                        if isinstance(item, (list, tuple)) and len(item) >= 3:
+                            try:
+                                cnf_d = float(item[2])
+                            except (TypeError, ValueError):
+                                continue
+                            box_pts, txt_d = item[0], str(item[1]).strip().upper()
                             if not txt_d or cnf_d < 0.20 or is_tax_date(txt_d):
                                 continue
                             try:
@@ -3737,6 +3761,19 @@ timestamp={self.first_good_ocr_time:.3f}""")
             "is_confirmed": self.status in ["CONFIRMED", "HISTORY_SAVED"]
         }
 
+    def is_confirmed_in_roi(self):
+        """True jika track sudah CONFIRMED/HISTORY_SAVED dan kendaraan belum meninggalkan ROI."""
+        return bool(
+            self.best_candidate_display
+            and (self.status in ("CONFIRMED", "HISTORY_SAVED") or self.history_saved)
+            and self.frames_outside_after_inside == 0
+            and self.inside_interest_area
+        )
+
+    def _effective_lost_timeout_sec(self):
+        """Pertahankan track terkonfirmasi yang masih di dalam ROI hingga 30 detik agar kendaraan diam tidak terhapus."""
+        return 30.0 if self.is_confirmed_in_roi() else LOST_INTEREST_TIMEOUT_SEC
+
     def check_lost_interest(self, now=None):
         """
         Memeriksa apakah kendaraan telah meninggalkan Detection Area atau tidak terlihat melebihi batas waktu (Lost Interest).
@@ -3754,7 +3791,7 @@ timestamp={self.first_good_ocr_time:.3f}""")
             return self.status
 
         time_since_seen = now - self.last_seen
-        is_time_lost = time_since_seen > LOST_INTEREST_TIMEOUT_SEC
+        is_time_lost = time_since_seen > self._effective_lost_timeout_sec()
         is_left_roi = (self.ever_inside_roi and self.frames_outside_after_inside >= LOST_INTEREST_OUTSIDE_FRAMES)
 
         if is_time_lost or is_left_roi:
@@ -4254,8 +4291,8 @@ class VehicleConfirmationManager:
                 if prev_status != "CONFIRMED" and new_status == "CONFIRMED":
                     newly_confirmed_tracks.append(trk)
 
-                # Hapus track yang sudah lost / tidak terlihat > LOST_INTEREST_TIMEOUT_SEC agar tidak tersisa di active state (kecuali sedang OCR)
-                if not trk.ocr_pending and not trk.plate_pending and (trk.lost_interest or trk.lifecycle_state in ("EXITING", "LOST", "DISCARDED")) and (now - trk.last_seen) > LOST_INTEREST_TIMEOUT_SEC:
+                # Hapus track yang sudah lost / tidak terlihat melebihi batas efektif (4.5s biasa, 30s confirmed diam di ROI)
+                if not trk.ocr_pending and not trk.plate_pending and (trk.lost_interest or trk.lifecycle_state in ("EXITING", "LOST", "DISCARDED")) and (now - trk.last_seen) > trk._effective_lost_timeout_sec():
                     stale_ids.append(tid)
 
             for tid in stale_ids:
@@ -4325,10 +4362,24 @@ class VehicleConfirmationManager:
             self.next_fallback_id += 1
             return tid
 
+    @staticmethod
+    def _mark_missing_track(tid, trk):
+        """Increment missing count dan transisikan ke EXITING hanya bila melampaui batas toleransi."""
+        trk.frames_missing = getattr(trk, 'frames_missing', 0) + 1
+        missing_limit = 20 if trk.is_confirmed_in_roi() else 3
+        if trk.frames_missing > missing_limit and trk.lifecycle_state == "ACTIVE":
+            trk.lifecycle_state = "EXITING"
+            if is_verbose_log():
+                print(f"[TRACK_EXITING]\ntrack_id={tid}", flush=True)
+
     def update(self, detections, is_stream=False):
         with self.lock:
             now = time.time()
-            stale_ids = [tid for tid, trk in self.tracks.items() if (now - trk.last_seen) > 5.0 and (trk.lost_interest or trk.lifecycle_state in ("EXITING", "LOST"))]
+            stale_ids = [
+                tid for tid, trk in self.tracks.items()
+                if (now - trk.last_seen) > (30.0 if (trk.is_confirmed_in_roi() and not trk.lost_interest) else 5.0)
+                and (trk.lost_interest or trk.lifecycle_state in ("EXITING", "LOST"))
+            ]
             for tid in stale_ids:
                 trk = self.tracks[tid]
                 trk.lifecycle_state = "EXPIRED"
@@ -4345,11 +4396,7 @@ class VehicleConfirmationManager:
                         print(f"[PRIMARY_SWITCH]\nold_track_id={self.primary_track_id}\nnew_track_id=None", flush=True)
                     self.primary_track_id = None
                 for tid, trk in self.tracks.items():
-                    trk.frames_missing = getattr(trk, 'frames_missing', 0) + 1
-                    if trk.frames_missing > 3 and trk.lifecycle_state == "ACTIVE":
-                        trk.lifecycle_state = "EXITING"
-                        if is_verbose_log():
-                            print(f"[TRACK_EXITING]\ntrack_id={tid}", flush=True)
+                    self._mark_missing_track(tid, trk)
                 return []
 
             # Jika single photo upload manual (bukan live stream)
@@ -4552,14 +4599,12 @@ time_from_good_ocr_to_confirmation_ms=0.0""")
                 det.pop("plate_crop", None)
                 updated_detections.append(det)
 
-            # Tandai track yang tidak terdeteksi di frame ini sebagai EXITING hanya jika hilang > 3 frame berturut-turut (toleransi 1-frame tracking flicker)
+            # Tandai track yang tidak terdeteksi di frame ini sebagai EXITING:
+            # - Track belum terkonfirmasi: hilang > 3 frame (toleransi flicker)
+            # - Track terkonfirmasi yang masih di dalam ROI: hilang > 20 frame (selaras _find_live_track max_missing=20)
             for tid, trk in self.tracks.items():
                 if tid not in visible_tids:
-                    trk.frames_missing = getattr(trk, 'frames_missing', 0) + 1
-                    if trk.frames_missing > 3 and trk.lifecycle_state == "ACTIVE":
-                        trk.lifecycle_state = "EXITING"
-                        if is_verbose_log():
-                            print(f"[TRACK_EXITING]\ntrack_id={tid}", flush=True)
+                    self._mark_missing_track(tid, trk)
 
             # Primary Track Switching Tracking: prioritaskan mobil yang sedang ANALYZING (mobil antre baru), baru kemudian mobil yang sudah CONFIRMED
             active_candidates = [d for d in updated_detections if d.get("inside_interest_area") and not d.get("lost_interest") and d.get("status") != "OUTSIDE_ROI"]
