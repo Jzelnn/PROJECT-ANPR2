@@ -3771,8 +3771,8 @@ timestamp={self.first_good_ocr_time:.3f}""")
         )
 
     def _effective_lost_timeout_sec(self):
-        """Pertahankan track terkonfirmasi yang masih di dalam ROI hingga 30 detik agar kendaraan diam tidak terhapus."""
-        return 30.0 if self.is_confirmed_in_roi() else LOST_INTEREST_TIMEOUT_SEC
+        """Pertahankan track terkonfirmasi di ROI hingga 8 detik agar toleran jeda inferensi, tetapi cepat putus bila tertutup."""
+        return 8.0 if self.is_confirmed_in_roi() else LOST_INTEREST_TIMEOUT_SEC
 
     def check_lost_interest(self, now=None):
         """
@@ -4364,9 +4364,9 @@ class VehicleConfirmationManager:
 
     @staticmethod
     def _mark_missing_track(tid, trk):
-        """Increment missing count dan transisikan ke EXITING hanya bila melampaui batas toleransi."""
+        """Increment missing count dan transisikan ke EXITING setelah melampaui batas frame hilang."""
         trk.frames_missing = getattr(trk, 'frames_missing', 0) + 1
-        missing_limit = 20 if trk.is_confirmed_in_roi() else 3
+        missing_limit = 2 if trk.is_confirmed_in_roi() else 3
         if trk.frames_missing > missing_limit and trk.lifecycle_state == "ACTIVE":
             trk.lifecycle_state = "EXITING"
             if is_verbose_log():
@@ -4377,7 +4377,7 @@ class VehicleConfirmationManager:
             now = time.time()
             stale_ids = [
                 tid for tid, trk in self.tracks.items()
-                if (now - trk.last_seen) > (30.0 if (trk.is_confirmed_in_roi() and not trk.lost_interest) else 5.0)
+                if (now - trk.last_seen) > (8.0 if (trk.is_confirmed_in_roi() and not trk.lost_interest and getattr(trk, "frames_missing", 0) <= 2) else 5.0)
                 and (trk.lost_interest or trk.lifecycle_state in ("EXITING", "LOST"))
             ]
             for tid in stale_ids:
@@ -7704,20 +7704,19 @@ def _find_live_track(now_epoch=None, confirmation_manager=None):
             if trk.status in ("DISCARDED", "UNREADABLE", "LOST"):
                 continue
 
-            # Jika kendaraan sudah terkonfirmasi di gate (CONFIRMED / HISTORY_SAVED),
-            # toleransi waktu diam di gerbang hingga 30 detik (menunggu pencet tombol dispenser).
-            is_confirmed_gate = bool(trk.best_candidate_display and (trk.status in ("CONFIRMED", "HISTORY_SAVED") or getattr(trk, "history_saved", False)))
-            max_age = 30.0 if is_confirmed_gate else LIVE_TRACK_MAX_AGE_SEC
-            max_missing = 20 if is_confirmed_gate else 0
+            if trk.lost_interest:
+                continue
+            if getattr(trk, "lifecycle_state", "") != "ACTIVE":
+                continue
 
-            # Jika belum terkonfirmasi, periksa lost_interest dan lifecycle_state secara ketat
-            if not is_confirmed_gate:
-                if trk.lost_interest:
-                    continue
-                if getattr(trk, "lifecycle_state", "") != "ACTIVE":
-                    continue
-                if getattr(trk, "inside_interest_area", True) is False:
-                    continue
+            # Jika kendaraan sudah terkonfirmasi di gate (CONFIRMED / HISTORY_SAVED),
+            # toleransi jeda inferensi hingga 8 detik dan maks 2 frame hilang (cepat NONE bila kamera ditutup / mobil pergi).
+            is_confirmed_gate = bool(trk.best_candidate_display and (trk.status in ("CONFIRMED", "HISTORY_SAVED") or getattr(trk, "history_saved", False)))
+            max_age = 8.0 if is_confirmed_gate else LIVE_TRACK_MAX_AGE_SEC
+            max_missing = 2 if is_confirmed_gate else 0
+
+            if not is_confirmed_gate and getattr(trk, "inside_interest_area", True) is False:
+                continue
 
             if getattr(trk, "frames_missing", 0) > max_missing:
                 continue
