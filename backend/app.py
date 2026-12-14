@@ -1345,6 +1345,14 @@ class CameraStreamManager:
             with self.lock:
                 self.status = "reconnecting"
                 self.cap = None
+                self.latest_frame = None
+                self.latest_jpeg = None
+                self._latest_jpeg_frame_id = -1
+                self.latest_frame_time = None
+                self.condition.notify_all()
+            cm_ctx = self.gate_context.confirmation_manager if self.gate_context else globals().get('confirmation_manager')
+            if cm_ctx:
+                cm_ctx.reset()
             try:
                 cap.release()
             except Exception:
@@ -4805,6 +4813,39 @@ def _async_body_task(track_id, full_img, bbox, initial_vtype, v_conf, has_bus_de
         })
 
 
+def _score_plate_candidate_box(
+    abs_box,
+    v_bbox,
+    iw,
+    ih,
+    p_conf,
+    initial_vtype="car",
+    min_car_rel_y=0.45,
+    check_geom=True,
+    alignment_only=False,
+    anchor_cy=None,
+    anchor_tol=0.10,
+):
+    """Validasi geometri & tinggi vertikal kotak plat agar menolak pantulan kaca depan (rel_y < 0.45) pada mobil/truk/bus."""
+    if not is_valid_plate_box(abs_box, iw, ih):
+        return None
+    vx1, vy1, vx2, vy2 = v_bbox
+    vw = max(1, vx2 - vx1)
+    vh = max(1, vy2 - vy1)
+    rel_y = ((abs_box[1] + abs_box[3]) / 2.0 - vy1) / float(vh)
+    if initial_vtype != "motorcycle" and rel_y < min_car_rel_y:
+        return None
+    if check_geom:
+        rel_w = (abs_box[2] - abs_box[0]) / float(vw)
+        rel_h = (abs_box[3] - abs_box[1]) / float(vh)
+        if rel_w < 0.05 or rel_w > 0.65 or rel_h < 0.015 or rel_h > 0.28:
+            return None
+    if alignment_only and anchor_cy is not None and abs(rel_y - anchor_cy) > anchor_tol:
+        return None
+    y_factor = 2.4 if rel_y >= 0.55 else (1.2 if rel_y >= 0.45 else 0.6)
+    return float(p_conf) * y_factor
+
+
 def _should_allow_ocr_attempt(track, now_ts=None, burst_limit=5, retry_cooldown_sec=1.5):
     """Izinkan burst OCR awal (<= burst_limit), lalu retry berkala tiap retry_cooldown_sec agar engine tidak pernah bisu permanen."""
     attempts = getattr(track, 'ocr_attempt_count', 0)
@@ -4872,22 +4913,21 @@ def _async_plate_task(track_id, vehicle_crop, v_bbox, full_img, iw, ih, submit_t
                     continue
                 cpx1, cpy1, cpx2, cpy2 = map(int, b.xyxy[0].tolist())
                 abs_box = [cx1 + cpx1, cy1 + cpy1, cx1 + cpx2, cy1 + cpy2]
-                if is_valid_plate_box(abs_box, iw, ih):
-                    p_conf = float(b.conf[0])
-                    rel_y = (cy1 + (cpy1 + cpy2) / 2.0 - vy1) / float(vh)
-                    rel_w = (cpx2 - cpx1) / float(vw)
-                    rel_h = (cpy2 - cpy1) / float(vh)
-                    # Filter out hood/windshield false positives for cars/trucks
-                    if initial_vtype != "motorcycle" and rel_y < 0.28:
-                        continue
-                    # Geometric sanity check: Indonesian plate is 5%-65% of car width, 1.5%-28% of car height
-                    if rel_w < 0.05 or rel_w > 0.65 or rel_h < 0.015 or rel_h > 0.28:
-                        continue
-                    if alignment_only and anchor_cy is not None and abs(rel_y - anchor_cy) > 0.10:
-                        continue
-                    # Prioritas posisi bumper bawah kendaraan (rel_y >= 0.50): plat bumper mendapat bobot 2.4x
-                    y_factor = 2.4 if rel_y >= 0.50 else (1.2 if rel_y >= 0.35 else 0.6)
-                    score = p_conf * y_factor
+                p_conf = float(b.conf[0])
+                score = _score_plate_candidate_box(
+                    abs_box,
+                    v_bbox,
+                    iw,
+                    ih,
+                    p_conf,
+                    initial_vtype=initial_vtype,
+                    min_car_rel_y=0.45,
+                    check_geom=True,
+                    alignment_only=alignment_only,
+                    anchor_cy=anchor_cy,
+                    anchor_tol=0.10,
+                )
+                if score is not None:
                     valid_crops.append((abs_box, p_conf, score))
 
             if not valid_crops and not alignment_only and DEEP_PLATE_FALLBACK and (attempt_count % 3 == 0):
@@ -4896,19 +4936,21 @@ def _async_plate_task(track_id, vehicle_crop, v_bbox, full_img, iw, ih, submit_t
                 for b in pdet_legacy.boxes:
                     cpx1, cpy1, cpx2, cpy2 = map(int, b.xyxy[0].tolist())
                     abs_box = [cx1 + cpx1, cy1 + cpy1, cx1 + cpx2, cy1 + cpy2]
-                    if is_valid_plate_box(abs_box, iw, ih):
-                        p_conf = float(b.conf[0])
-                        rel_y = (cy1 + (cpy1 + cpy2) / 2.0 - vy1) / float(vh)
-                        rel_w = (cpx2 - cpx1) / float(vw)
-                        rel_h = (cpy2 - cpy1) / float(vh)
-                        if initial_vtype != "motorcycle" and rel_y < 0.28:
-                            continue
-                        if rel_w < 0.05 or rel_w > 0.65 or rel_h < 0.015 or rel_h > 0.28:
-                            continue
-                        if alignment_only and anchor_cy is not None and abs(rel_y - anchor_cy) > 0.10:
-                            continue
-                        y_factor = 2.4 if rel_y >= 0.50 else (1.2 if rel_y >= 0.35 else 0.6)
-                        score = p_conf * y_factor
+                    p_conf = float(b.conf[0])
+                    score = _score_plate_candidate_box(
+                        abs_box,
+                        v_bbox,
+                        iw,
+                        ih,
+                        p_conf,
+                        initial_vtype=initial_vtype,
+                        min_car_rel_y=0.45,
+                        check_geom=True,
+                        alignment_only=alignment_only,
+                        anchor_cy=anchor_cy,
+                        anchor_tol=0.10,
+                    )
+                    if score is not None:
                         valid_crops.append((abs_box, p_conf, score))
 
             # Fallback B: Contrast Enhancement (CLAHE) for dark/shadowed vehicles (throttled in stream mode)
@@ -4928,17 +4970,18 @@ def _async_plate_task(track_id, vehicle_crop, v_bbox, full_img, iw, ih, submit_t
                             continue
                         cpx1, cpy1, cpx2, cpy2 = map(int, b.xyxy[0].tolist())
                         abs_box = [cx1 + cpx1, cy1 + cpy1, cx1 + cpx2, cy1 + cpy2]
-                        if is_valid_plate_box(abs_box, iw, ih):
-                            p_conf = float(b.conf[0])
-                            rel_y = (cy1 + (cpy1 + cpy2) / 2.0 - vy1) / float(vh)
-                            rel_w = (cpx2 - cpx1) / float(vw)
-                            rel_h = (cpy2 - cpy1) / float(vh)
-                            if initial_vtype != "motorcycle" and rel_y < 0.28:
-                                continue
-                            if rel_w < 0.05 or rel_w > 0.65 or rel_h < 0.015 or rel_h > 0.28:
-                                continue
-                            y_factor = 2.4 if rel_y >= 0.50 else (1.2 if rel_y >= 0.35 else 0.6)
-                            score = p_conf * y_factor
+                        p_conf = float(b.conf[0])
+                        score = _score_plate_candidate_box(
+                            abs_box,
+                            v_bbox,
+                            iw,
+                            ih,
+                            p_conf,
+                            initial_vtype=initial_vtype,
+                            min_car_rel_y=0.45,
+                            check_geom=True,
+                        )
+                        if score is not None:
                             valid_crops.append((abs_box, p_conf, score))
                 except Exception:
                     pass
@@ -4962,15 +5005,22 @@ def _async_plate_task(track_id, vehicle_crop, v_bbox, full_img, iw, ih, submit_t
                 margin_x = max(10, int(vw * 0.05))
                 margin_y = max(10, int(vh * 0.05))
                 if (vx1 - margin_x <= plate_cx <= vx2 + margin_x) and (vy1 <= plate_cy <= vy2 + margin_y):
-                    if is_valid_plate_box(abs_box, iw, ih):
-                        p_conf = float(b.conf[0])
-                        rel_y = (plate_cy - vy1) / float(vh)
-                        if initial_vtype != "motorcycle" and rel_y < 0.35:
-                            continue
-                        if alignment_only and anchor_cy is not None and abs(rel_y - anchor_cy) > 0.08:
-                            continue
-                        y_factor = 2.4 if rel_y >= 0.55 else (1.2 if rel_y >= 0.40 else 0.6)
-                        valid_crops.append((abs_box, p_conf, p_conf * y_factor))
+                    p_conf = float(b.conf[0])
+                    score = _score_plate_candidate_box(
+                        abs_box,
+                        v_bbox,
+                        iw,
+                        ih,
+                        p_conf,
+                        initial_vtype=initial_vtype,
+                        min_car_rel_y=0.45,
+                        check_geom=False,
+                        alignment_only=alignment_only,
+                        anchor_cy=anchor_cy,
+                        anchor_tol=0.08,
+                    )
+                    if score is not None:
+                        valid_crops.append((abs_box, p_conf, score))
 
         if valid_crops:
             valid_crops.sort(key=lambda x: -x[2])
@@ -5795,13 +5845,18 @@ def run_anpr(image_input, vehicle_conf=None, motorcycle_conf=None, plate_conf=No
                                 continue
                             cpx1, cpy1, cpx2, cpy2 = map(int, b.xyxy[0].tolist())
                             abs_box = [cx1 + cpx1, cy1 + cpy1, cx1 + cpx2, cy1 + cpy2]
-                            if is_valid_plate_box(abs_box, iw, ih):
-                                p_conf = float(b.conf[0])
-                                rel_y = (cy1 + (cpy1 + cpy2) / 2.0 - y1) / float(vh)
-                                if initial_vtype != "motorcycle" and rel_y < 0.25:
-                                    continue
-                                y_factor = 2.4 if rel_y >= 0.55 else (1.2 if rel_y >= 0.40 else 0.6)
-                                score = p_conf * y_factor
+                            p_conf = float(b.conf[0])
+                            score = _score_plate_candidate_box(
+                                abs_box,
+                                [x1, y1, x2, y2],
+                                iw,
+                                ih,
+                                p_conf,
+                                initial_vtype=initial_vtype,
+                                min_car_rel_y=0.45,
+                                check_geom=False,
+                            )
+                            if score is not None:
                                 valid_crops.append((abs_box, p_conf, score))
                         _dt_p1 = time.perf_counter() - _t_p1
                         t_plate_total += _dt_p1
@@ -5827,13 +5882,18 @@ def run_anpr(image_input, vehicle_conf=None, motorcycle_conf=None, plate_conf=No
                         for b in pdet_legacy.boxes:
                             cpx1, cpy1, cpx2, cpy2 = map(int, b.xyxy[0].tolist())
                             abs_box = [cx1 + cpx1, cy1 + cpy1, cx1 + cpx2, cy1 + cpy2]
-                            if is_valid_plate_box(abs_box, iw, ih):
-                                p_conf = float(b.conf[0])
-                                rel_y = (cy1 + (cpy1 + cpy2) / 2.0 - y1) / float(vh)
-                                if initial_vtype != "motorcycle" and rel_y < 0.25:
-                                    continue
-                                y_factor = 2.4 if rel_y >= 0.55 else (1.2 if rel_y >= 0.40 else 0.6)
-                                score = p_conf * y_factor
+                            p_conf = float(b.conf[0])
+                            score = _score_plate_candidate_box(
+                                abs_box,
+                                [x1, y1, x2, y2],
+                                iw,
+                                ih,
+                                p_conf,
+                                initial_vtype=initial_vtype,
+                                min_car_rel_y=0.45,
+                                check_geom=False,
+                            )
+                            if score is not None:
                                 valid_crops.append((abs_box, p_conf, score))
                         _dt_p2 = time.perf_counter() - _t_p2
                         t_plate_total += _dt_p2
@@ -6416,11 +6476,15 @@ class StreamInferenceWorker:
                 frame = csm.get_latest_frame()
                 frame_id = csm.frame_id
                 frame_capture_time = csm.latest_frame_time
-                last_processed_frame_id = frame_id
 
-            if frame is None:
-                time.sleep(0.02)
+            if frame is None or frame_id == last_processed_frame_id:
+                # Stream RTSP belum mengirim frame baru (macet/freeze): jangan proses ulang frame beku
+                # agar umur track kendaraan lama tidak terus diperpanjang saat kamera stall.
+                if cm and frame_capture_time and (time.time() - frame_capture_time) > 8.0:
+                    cm.check_lost_tracks()
+                time.sleep(0.04)
                 continue
+            last_processed_frame_id = frame_id
 
             has_pending_ocr = False
             has_active_track = False
@@ -7854,6 +7918,16 @@ def _execute_alpr_kit_capture(is_capture=False, stream_url_param="", gate_id="IN
     base_max_age_ms = float(os.environ.get("ANPR_GATE_FRAME_MAX_AGE_MS", "600"))
     avg_interval_ms = float(getattr(siw, "avg_infer_interval_ms", 0.0) or 0.0) if siw else 0.0
     guard_tolerance_ms = max(base_max_age_ms, 2.0 * avg_interval_ms)
+
+    # Batas keras kesegaran stream kamera (tidak bisa dilewati walau track lama masih aktif):
+    # mencegah plat lama nyangkut ber menit-menit saat RTSP macet / sedang reconnect.
+    if not stream_url_param and csm and csm.running:
+        stream_hard_stale_ms = max(guard_tolerance_ms, float(os.environ.get("ANPR_STREAM_HARD_STALE_MS", "8000")))
+        cam_ts = getattr(csm, 'latest_frame_time', None)
+        cam_stale_ms = (now_epoch - cam_ts) * 1000.0 if cam_ts is not None else 0.0
+        if getattr(csm, 'status', '') == "reconnecting" or (cam_ts is not None and cam_stale_ms > stream_hard_stale_ms):
+            print(f"[GUARD] Gate {gate_id} stream stalled/reconnecting (status={getattr(csm, 'status', '')}, cam_age_ms={cam_stale_ms:.1f}ms) - returning empty plate", flush=True)
+            return stream_empty_fast(gate_id, csm, now_epoch, now_str, t_req_start, is_capture, gate_ctx, last_response_image)
 
     # Deteksi kendaraan aktif/pending di ROI:
     # Jika kendaraan ada di ROI (_find_live_track atau _has_pending_live_vehicle),
