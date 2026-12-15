@@ -4008,12 +4008,12 @@ timestamp={self.first_good_ocr_time:.3f}""")
         # FAST EVIDENCE-BASED CONFIRMATION (< 250ms)
         # ============================================================
         # 1. Instant Single-Frame Confirmation:
-        # Hanya kunci di Frame 1 jika keyakinan benar-benar tinggi (>= 0.88) + seri lengkap.
-        # Bacaan tanggung (0.65-0.87) akibat kendaraan masih bergerak / silau matahari ditahan dulu agar di-vote multi-frame!
+        # Hanya kunci di Frame 1 jika keyakinan tinggi (>= 0.84) + seri lengkap.
+        # Bacaan tanggung (< 0.84) akibat kendaraan masih bergerak / silau matahari ditahan dulu agar di-vote multi-frame!
         try:
-            instant_single_conf = float(os.environ.get("ANPR_INSTANT_SINGLE_CONF", "0.88"))
+            instant_single_conf = float(os.environ.get("ANPR_INSTANT_SINGLE_CONF", "0.84"))
         except (TypeError, ValueError):
-            instant_single_conf = 0.88
+            instant_single_conf = 0.84
         best_parts = format_license_plate(best_plate, compact=False).split() if best_plate else []
         has_any_suffix = _has_complete_plate_suffix(best_plate)
         has_full_suffix = (len(best_parts) == 3 and len(best_parts[2]) >= 2) or p_type == "military"
@@ -4565,10 +4565,10 @@ class VehicleConfirmationManager:
                     det["candidate_matches"] = 1
                     det["plate_detected"] = bool(det.get("plate_bbox") or det.get("plate_detected"))
 
-                    # SINGLE PHOTO: konfirmasi hanya jika struktur plat valid dan conf melewati gerbang history.
+                    # SINGLE PHOTO: konfirmasi hanya jika struktur plat lengkap berseri belakang dan conf melewati gerbang history.
                     # Selain itu status UNREADABLE (ANPR_UNREADABLE=0 mengembalikan konfirmasi lama).
                     now_ts = time.time()
-                    can_confirm = bool(is_valid_struct and p_conf >= SINGLE_PHOTO_CONFIRM_CONF)
+                    can_confirm = bool(is_valid_struct and _has_complete_plate_suffix(p_text) and p_conf >= SINGLE_PHOTO_CONFIRM_CONF)
                     if unreadable_status_enabled() and not can_confirm:
                         det["status"] = "UNREADABLE"
                         det["ocr_status"] = "UNREADABLE"
@@ -5513,7 +5513,7 @@ def generate_annotated_frame(img, detections, interest_area=None, frame_id=None,
         return None, None, None
 
 
-def _resolve_vehicle_type_for_box(raw_vtype, bx1, by1, bx2, by2, img_w, raw_motor_boxes=None):
+def _resolve_vehicle_type_for_box(raw_vtype, bx1, by1, bx2, by2, img_w, raw_motor_boxes=None, img_h=None):
     """Koreksi misklasifikasi motor-sebagai-mobil berdasarkan rasio geometri tinggi/ramping atau tumpang-tindih deteksi motor."""
     if raw_vtype != "car":
         return raw_vtype
@@ -5521,9 +5521,15 @@ def _resolve_vehicle_type_for_box(raw_vtype, bx1, by1, bx2, by2, img_w, raw_moto
     bh_v = max(1, by2 - by1)
     w_rat = bw_v / float(max(1, img_w))
     aspect_hw = bh_v / float(bw_v)
-    if aspect_hw >= 1.45 and w_rat <= 0.24:
+    # Hindari salah mengira mobil yang baru masuk setengah badan di belokan/tepi kiri-kanan sebagai motor
+    not_clipped_entry = True
+    if img_w and (bx1 <= int(round(img_w * 0.04)) or bx2 >= int(round(img_w * 0.96))):
+        not_clipped_entry = False
+    if img_h and by2 < int(round(img_h * 0.52)):
+        not_clipped_entry = False
+    if not_clipped_entry and aspect_hw >= 1.45 and w_rat <= 0.24:
         return "motorcycle"
-    if raw_motor_boxes and w_rat <= 0.28 and any(compute_iou([bx1, by1, bx2, by2], mb) >= 0.45 for mb in raw_motor_boxes):
+    if not_clipped_entry and raw_motor_boxes and w_rat <= 0.28 and any(compute_iou([bx1, by1, bx2, by2], mb) >= 0.45 for mb in raw_motor_boxes):
         return "motorcycle"
     return raw_vtype
 
@@ -5653,7 +5659,7 @@ def run_anpr(image_input, vehicle_conf=None, motorcycle_conf=None, plate_conf=No
         if bw < 40 or bh < 40 or (area / float(max(1, iw * ih))) < 0.015:
             continue
 
-        vehicle_type = _resolve_vehicle_type_for_box(raw_vtype, x1, y1, x2, y2, iw, raw_motor_boxes=raw_motor_boxes)
+        vehicle_type = _resolve_vehicle_type_for_box(raw_vtype, x1, y1, x2, y2, iw, raw_motor_boxes=raw_motor_boxes, img_h=ih)
         is_existing_track = bool(track_id is not None and track_id in confirmation_manager.tracks)
         threshold = VEHICLE_TRACK_CONTINUE_CONF if is_existing_track else (m_conf_thresh if vehicle_type == "motorcycle" else v_conf_thresh)
         if v_conf < threshold:
@@ -5822,10 +5828,17 @@ def run_anpr(image_input, vehicle_conf=None, motorcycle_conf=None, plate_conf=No
             existing_trk.vehicle_infer_ms = pure_infer_ms
             existing_trk.vehicle_lock_wait_ms = lock_wait_ms
             existing_trk.initial_vtype = initial_vtype
-            if initial_vtype == "motorcycle":
-                existing_trk.cached_vtype = "motorcycle"
-                existing_trk.cached_body_style = "Motor"
-                existing_trk.cached_body_conf = round(float(v_conf or 0.85), 3)
+            w_rat_box = (x2 - x1) / float(max(1, iw))
+            if initial_vtype == "motorcycle" and w_rat_box <= 0.26:
+                if existing_trk.cached_vtype in (None, "motorcycle"):
+                    existing_trk.cached_vtype = "motorcycle"
+                    existing_trk.cached_body_style = "Motor"
+                    existing_trk.cached_body_conf = round(float(v_conf or 0.85), 3)
+            elif initial_vtype != "motorcycle" and w_rat_box >= 0.28 and existing_trk.cached_vtype == "motorcycle":
+                # Mobil yang frame awalnya sempat terdeteksi sempit di tikungan harus segera pulih ke car/SUV/MPV
+                existing_trk.cached_vtype = None
+                existing_trk.cached_body_style = None
+                existing_trk.cached_body_conf = 0.0
             if is_verbose_log():
                 print(f"[PERF_VEHICLE] frame_id={frame_id} track_id={tid} veh_conf={v_conf:.3f} ({v_conf*100:.1f}%) duration_ms={t_yolo_duration_ms:.1f} infer_ms={pure_infer_ms:.1f} lock_wait_ms={lock_wait_ms:.1f}", flush=True)
 
@@ -7935,9 +7948,13 @@ def _is_live_candidate_ready(trk, min_unconfirmed_conf=None):
         return False
     if min_unconfirmed_conf is None:
         try:
-            min_unconfirmed_conf = float(os.environ.get("ANPR_LIVE_MIN_UNCONFIRMED_CONF", "0.72"))
+            min_unconfirmed_conf = float(os.environ.get("ANPR_LIVE_MIN_UNCONFIRMED_CONF", "0.68"))
         except (TypeError, ValueError):
-            min_unconfirmed_conf = 0.72
+            min_unconfirmed_conf = 0.68
+    # Plat 1 digit (misal 'W 5 PV' hasil salah baca 'N 1999 SPT') rawan noise -> wajib keyakinan >= 0.78
+    m_1d = re.match(r'^[A-Z]{1,2}(\d)[A-Z]{1,3}$', re.sub(r'[^A-Z0-9]', '', str(trk.best_candidate_display).upper()))
+    if m_1d and conf_val < 0.78:
+        return False
     return conf_val >= min_unconfirmed_conf
 
 
@@ -8295,9 +8312,12 @@ def _execute_alpr_kit_capture(is_capture=False, stream_url_param="", gate_id="IN
                     )
                     quick_res = q_future.result(timeout=rem_quick)
                     dets = quick_res.get("detections", [])
-                    if dets and dets[0].get("license_plate"):
-                        p_det = dets[0]
-                        p_txt = p_det["license_plate"]
+                    p_det0 = dets[0] if dets else None
+                    p_txt0 = (p_det0.get("license_plate") or "") if p_det0 else ""
+                    p_stat0 = (p_det0.get("status") or "") if p_det0 else ""
+                    if p_det0 and p_txt0 and p_stat0 != "UNREADABLE" and _has_complete_plate_suffix(p_txt0):
+                        p_det = p_det0
+                        p_txt = p_txt0
                         p_conf = p_det.get("plate_confidence") or 0.85
                         v_type = p_det.get("vehicle_type") or "car"
                         b_style = p_det.get("body_style") or ""
@@ -8373,9 +8393,12 @@ def _execute_alpr_kit_capture(is_capture=False, stream_url_param="", gate_id="IN
 
     primary_det = result["detections"][0] if result.get("detections") else {}
     plate_text = primary_det.get("license_plate") or ""
+    if primary_det.get("status") == "UNREADABLE" or (plate_text and not _has_complete_plate_suffix(plate_text)):
+        plate_text = ""
+        primary_det = {}
     v_type = primary_det.get("vehicle_type") or "car"
     b_style = primary_det.get("body_style") or ""
-    conf = primary_det.get("plate_confidence") or primary_det.get("confidence") or 0.0
+    conf = (primary_det.get("plate_confidence") or primary_det.get("confidence") or 0.0) if plate_text else 0.0
 
     if primary_det and primary_det.get("is_newly_confirmed"):
         rec = save_parking_record(primary_det, source_img=frame, gate_id=gate_id)
