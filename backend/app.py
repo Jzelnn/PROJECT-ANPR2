@@ -1679,9 +1679,9 @@ def map_vehicle_class_name(cls_id, model=vehicle_model):
 def crop_plate_with_padding(image, px1, py1, px2, py2, pad_x_ratio=0.0, pad_y_ratio=0.0):
     """Crop plat nomor tanpa padding bumper luar agar karakter plat nomor bersih dari kontaminasi baut/bezel."""
     ih, iw = image.shape[:2]
-    pw, ph = px2 - px1, py2 - py1
-    pad_x = int(pw * pad_x_ratio)
-    pad_y = int(ph * pad_y_ratio)
+    pw, ph = max(1, px2 - px1), max(1, py2 - py1)
+    pad_x = max(2, int(round(pw * pad_x_ratio))) if pad_x_ratio > 0 else 0
+    pad_y = max(1, int(round(ph * pad_y_ratio))) if pad_y_ratio > 0 else 0
     x1_pad = max(0, px1 - pad_x)
     y1_pad = max(0, py1 - pad_y)
     x2_pad = min(iw, px2 + pad_x)
@@ -2846,9 +2846,20 @@ def cct_read_plate(plate_crop):
         return "", 0.0
 
 
-def prefer_rapid_reading(c_fused, c_conf, c_valid, r_fused, r_conf, r_valid):
+def _has_explicit_raw_prefix(raw_text, extra_texts=None):
+    """True jika string mentah OCR diawali huruf/kode wilayah eksplisit (bukan tebakan auto-'B' dari angka murni)."""
+    texts = [raw_text] + (list(extra_texts) if extra_texts else [])
+    for t in texts:
+        clean = re.sub(r'[^A-Z0-9]', '', str(t or '').upper())
+        if len(clean) >= 4 and clean[0].isalpha():
+            return True
+    return False
+
+
+def prefer_rapid_reading(c_fused, c_conf, c_valid, r_fused, r_conf, r_valid, c_prefix_guessed=False, r_prefix_guessed=False):
     """
     RapidOCR / kandidat baru menggantikan pemenang saat ini hanya bila hasilnya valid dan lebih yakin,
+    memiliki huruf wilayah asli (bukan tebakan 'B') mengalahkan hasil tebakan,
     atau lebih lengkap memiliki huruf seri belakang (mengalahkan bacaan terpotong tanpa seri),
     atau bila pemenang sebelumnya belum valid.
     """
@@ -2861,6 +2872,11 @@ def prefer_rapid_reading(c_fused, c_conf, c_valid, r_fused, r_conf, r_valid):
     if r_has_suf and not c_has_suf:
         return True
     if c_has_suf and not r_has_suf:
+        return False
+    # Huruf wilayah eksplisit (mis. 'F 1821 HX') mengalahkan hasil tebakan auto-'B' ('1821HX' -> 'B 1821 HX')
+    if c_prefix_guessed and not r_prefix_guessed:
+        return True
+    if r_prefix_guessed and not c_prefix_guessed:
         return False
     if os.environ.get("ANPR_OCR_LONGER_WINS", "0") == "1":
         if len(_plate_norm(r_fused)) > len(_plate_norm(c_fused)):
@@ -2907,7 +2923,7 @@ def _prepare_plate_recovery_variant(row_crop):
         return None, None
 
 
-def ensemble_plate_reading(plate_crop, should_skip_fallbacks=None, vehicle_type=None, is_stream=False):
+def ensemble_plate_reading(plate_crop, should_skip_fallbacks=None, vehicle_type=None, is_stream=False, wider_plate_crop=None):
     """
     Pembacaan plat nomor Hybrid teroptimasi untuk Raspberry Pi Cortex-A72:
     1) Pass 1: Pure PyTorch Character Model YOLO (imgsz=384) pada crop asli.
@@ -2942,6 +2958,7 @@ def ensemble_plate_reading(plate_crop, should_skip_fallbacks=None, vehicle_type=
     winner_fused = ""
     winner_conf = 0.0
     winner_valid = False
+    winner_prefix_guessed = False
 
     # 0. Pass Utama PaddleOCR jika ocr_engine: paddle (default x86-64)
     if OCR_ENGINE == "paddle" and not DISABLE_PADDLE and paddle_engine is not None:
@@ -2959,10 +2976,12 @@ def ensemble_plate_reading(plate_crop, should_skip_fallbacks=None, vehicle_type=
                 best_conf = p_conf
                 method_used = "paddle_ocr"
                 winner_fused, winner_conf, winner_valid = p_fused, p_conf, True
+                winner_prefix_guessed = not _has_explicit_raw_prefix(p_raw, all_p)
                 c_valid = True
 
     # 1. Pass Utama Cepat: cct-xs (ONNX, ~65ms di Raspberry Pi 4) pada baris nomor polisi.
-    #    Jika sudah valid dengan keyakinan tinggi (>= skip_rapid_at), langsung selesai tanpa YOLO Char (~1180ms)!
+    #    Jika sudah valid dengan keyakinan tinggi (>= skip_rapid_at) DAN huruf depan terbaca eksplisit (bukan tebakan 'B'),
+    #    langsung selesai tanpa YOLO Char (~1180ms)!
     if fast_plate_enabled():
         t_cct = time.perf_counter()
         cct_row = plate_number_row(plate_crop, ratio=cct_row_ratio(vehicle_type))
@@ -2971,6 +2990,7 @@ def ensemble_plate_reading(plate_crop, should_skip_fallbacks=None, vehicle_type=
         if cct_raw:
             cct_fused = refine_indonesian_plate("", cct_raw, [cct_raw]) or ""
             cct_valid = bool(cct_fused) and is_valid_indonesian_plate_structure(cct_fused)[0]
+            cct_guessed = not _has_explicit_raw_prefix(cct_raw)
             print(
                 f"[CCT_OCR] raw='{cct_raw}' conf={cct_conf:.2f} fused='{cct_fused}' valid={cct_valid} ms={cct_ms:.1f}",
                 flush=True,
@@ -2980,51 +3000,60 @@ def ensemble_plate_reading(plate_crop, should_skip_fallbacks=None, vehicle_type=
                 best_conf = cct_conf
                 method_used = "cct_xs"
                 winner_fused, winner_conf, winner_valid = cct_fused, cct_conf, True
+                winner_prefix_guessed = cct_guessed
                 c_valid = True
 
-    # 2. Pass Kedua: YOLO Character Model hanya jika cct-xs belum yakin (< skip_rapid_at) atau dimatikan
-    if not (winner_valid and winner_conf >= skip_rapid_at):
+    # 2. Pass Kedua: YOLO Character Model hanya jika pemenang belum yakin (< skip_rapid_at) atau prefix-nya masih hasil tebakan
+    if not (winner_valid and winner_conf >= skip_rapid_at and not winner_prefix_guessed):
         c_raw, c_conf, line1 = read_plate_with_char_model(row_crop, conf=char_conf_thresh)
         c_raw = c_raw.upper() if c_raw else ""
         c_fused = refine_indonesian_plate(c_raw) if c_raw else ""
         char_is_valid = bool(c_fused) and is_valid_indonesian_plate_structure(c_fused)[0]
+        c_guessed = not _has_explicit_raw_prefix(c_raw)
         print(f"[CHAR_OCR] variant=orig raw='{c_raw}' conf={c_conf:.2f} fused='{c_fused}' valid={char_is_valid}", flush=True)
-        if c_raw and prefer_rapid_reading(winner_fused, winner_conf, winner_valid, c_fused or c_raw, c_conf, char_is_valid):
+        if c_raw and prefer_rapid_reading(winner_fused, winner_conf, winner_valid, c_fused or c_raw, c_conf, char_is_valid, winner_prefix_guessed, c_guessed):
             c_fixed = verify_and_fix_plate_digits(raw_plate_crop, c_fused or c_raw, vehicle_type=vehicle_type)
             final_formatted = c_fixed or c_fused or c_raw
             best_conf = c_conf
             method_used = "hybrid_char_cct" if winner_valid else "pure_char_yolo"
             if char_is_valid:
                 winner_fused, winner_conf, winner_valid = c_fused, c_conf, True
+                winner_prefix_guessed = c_guessed
                 c_valid = True
 
-    # 3. RapidOCR. Pemenang saat ini (karakter atau cct-xs) yang sudah sangat yakin melewati mesin ini.
-    if not (winner_valid and winner_conf >= skip_rapid_at):
+    # 3. RapidOCR. Pemenang saat ini (karakter atau cct-xs) yang sudah sangat yakin + ber-prefix asli melewati mesin ini.
+    if not (winner_valid and winner_conf >= skip_rapid_at and not winner_prefix_guessed):
         r_text, r_conf, r_all_texts = rapidocr_read_plate(
-            plate_crop, return_all=True, allow_full_det=not winner_valid
+            plate_crop, return_all=True, allow_full_det=not winner_valid or winner_prefix_guessed
         )
         if r_text or r_all_texts:
             # Gabungkan (fuse) char_raw dari YOLO dengan r_text/r_all_texts dari RapidOCR PP-OCR
             r_fused = refine_indonesian_plate(c_raw, r_text, r_all_texts) or refine_indonesian_plate("", r_text, r_all_texts) or ""
             r_valid = bool(r_fused) and is_valid_indonesian_plate_structure(r_fused)[0]
+            r_guessed = not _has_explicit_raw_prefix(r_text, [c_raw] + list(r_all_texts))
             print(f"[RAPID_OCR] raw='{r_text}' all={r_all_texts} conf={r_conf:.2f} fused='{r_fused}' valid={r_valid} (char valid={c_valid})", flush=True)
-            if prefer_rapid_reading(winner_fused, winner_conf, winner_valid, r_fused, r_conf, r_valid):
+            if prefer_rapid_reading(winner_fused, winner_conf, winner_valid, r_fused, r_conf, r_valid, winner_prefix_guessed, r_guessed):
                 final_formatted = verify_and_fix_plate_digits(raw_plate_crop, r_fused, vehicle_type=vehicle_type) or r_fused
                 best_conf = r_conf
                 if method_used in ("hybrid_char_cct", "cct_xs"):
                     method_used = "hybrid_cct_rapidocr"
                 else:
                     method_used = "hybrid_char_rapidocr" if c_raw else "rapidocr_onnx"
+                winner_fused = r_fused
+                winner_conf = r_conf
                 winner_valid = True
+                winner_prefix_guessed = r_guessed
                 c_valid = True
             elif not final_formatted and (r_fused or r_text):
                 final_formatted = r_fused or r_text
                 best_conf = r_conf
                 method_used = "rapidocr_onnx"
+                winner_prefix_guessed = r_guessed
 
     # 3. Fallback / Recovery 1 varian citra (antiglare / rectified / CLAHE) bila:
     #    - hasil belum valid lengkap (atau terpotong tanpa huruf seri belakang), ATAU
-    #    - keyakinan masih sedang/rendah (< ANPR_OCR_RECOVERY_CONF default 0.85) akibat silau matahari/miring.
+    #    - keyakinan masih sedang/rendah (< ANPR_OCR_RECOVERY_CONF default 0.85) akibat silau matahari/miring, ATAU
+    #    - prefix masih tebakan (bukan huruf wilayah eksplisit).
     #    Catatan C8: untuk sinkron cold_scan (is_stream=False) yang sudah mendapat plat lengkap (>=0.68),
     #    hanya jalankan cct-xs cepat (ONNX) dan tunda YOLO Char tambahan ke mode stream background agar latensi p95 <= 1.2s.
     try:
@@ -3033,27 +3062,32 @@ def ensemble_plate_reading(plate_crop, should_skip_fallbacks=None, vehicle_type=
         recovery_conf_thresh = 0.85
     has_complete_now = bool(c_valid and _has_complete_plate_suffix(final_formatted))
     conf_now = float(best_conf or 0.0)
-    needs_recovery = (not has_complete_now) or (conf_now < recovery_conf_thresh)
+    needs_recovery = (not has_complete_now) or (conf_now < recovery_conf_thresh) or winner_prefix_guessed
     if needs_recovery:
         if should_skip_fallbacks is None or not should_skip_fallbacks():
-            enh_name, enh_img = _prepare_plate_recovery_variant(row_crop)
+            rec_base = plate_number_row(wider_plate_crop, vehicle_type=vehicle_type) if (
+                wider_plate_crop is not None and getattr(wider_plate_crop, "size", 0) > 0 and (winner_prefix_guessed or not has_complete_now)
+            ) else row_crop
+            enh_name, enh_img = _prepare_plate_recovery_variant(rec_base)
             if enh_img is not None:
                 if fast_plate_enabled() and not _cct_failed:
-                    enh_cct_img = plate_number_row(enh_img, ratio=cct_row_ratio(vehicle_type)) if row_crop is plate_crop else enh_img
+                    enh_cct_img = plate_number_row(enh_img, ratio=cct_row_ratio(vehicle_type)) if rec_base is plate_crop or rec_base is wider_plate_crop else enh_img
                     ec_raw, ec_conf = cct_read_plate(enh_cct_img)
                     if ec_raw:
                         ec_fused = refine_indonesian_plate("", ec_raw, [ec_raw]) or ""
                         ec_valid = bool(ec_fused) and is_valid_indonesian_plate_structure(ec_fused)[0]
-                        if prefer_rapid_reading(winner_fused or final_formatted, best_conf, winner_valid, ec_fused, ec_conf, ec_valid):
+                        ec_guessed = not _has_explicit_raw_prefix(ec_raw)
+                        if prefer_rapid_reading(winner_fused or final_formatted, best_conf, winner_valid, ec_fused, ec_conf, ec_valid, winner_prefix_guessed, ec_guessed):
                             final_formatted = verify_and_fix_plate_digits(raw_plate_crop, ec_fused, vehicle_type=vehicle_type) or ec_fused
                             best_conf = ec_conf
                             winner_fused, winner_conf, winner_valid = ec_fused, ec_conf, True
+                            winner_prefix_guessed = ec_guessed
                             c_valid = True
                             method_used = f"cct_{enh_name}"
                 run_heavy_char_recovery = (
                     (not _has_complete_plate_suffix(final_formatted))
                     or float(best_conf or 0.0) < 0.68
-                    or (is_stream and float(best_conf or 0.0) < 0.80)
+                    or (is_stream and (float(best_conf or 0.0) < 0.80 or winner_prefix_guessed))
                 )
                 if run_heavy_char_recovery:
                     e_raw, e_conf, _ = read_plate_with_char_model(enh_img, conf=char_conf_thresh)
@@ -3061,11 +3095,13 @@ def ensemble_plate_reading(plate_crop, should_skip_fallbacks=None, vehicle_type=
                     if e_raw:
                         e_fused = refine_indonesian_plate(e_raw, r_text, r_all_texts) or refine_indonesian_plate(e_raw) or ""
                         e_valid = bool(e_fused) and is_valid_indonesian_plate_structure(e_fused)[0]
+                        e_guessed = not _has_explicit_raw_prefix(e_raw, [r_text] + list(r_all_texts))
                         print(f"[CHAR_OCR] variant={enh_name} raw='{e_raw}' conf={e_conf:.2f} fused='{e_fused}' valid={e_valid}", flush=True)
-                        if prefer_rapid_reading(winner_fused or final_formatted, best_conf, winner_valid, e_fused, e_conf, e_valid) or (not final_formatted and e_fused):
+                        if prefer_rapid_reading(winner_fused or final_formatted, best_conf, winner_valid, e_fused, e_conf, e_valid, winner_prefix_guessed, e_guessed) or (not final_formatted and e_fused):
                             final_formatted = verify_and_fix_plate_digits(raw_plate_crop, e_fused or e_raw, vehicle_type=vehicle_type) or e_fused or e_raw
                             c_raw = e_raw
                             best_conf = max(best_conf, e_conf)
+                            winner_prefix_guessed = e_guessed
                             method_used = f"char_yolo_{enh_name}"
 
     # 4. Fallback PaddleOCR hanya jika mode yolo_char aktif dan belum ada hasil
@@ -3077,6 +3113,11 @@ def ensemble_plate_reading(plate_crop, should_skip_fallbacks=None, vehicle_type=
         p_refined = refine_indonesian_plate(c_raw, paddle_raw, all_paddle)
         final_formatted = p_refined or paddle_raw
         best_conf = max(best_conf, paddle_conf)
+
+    # Jika huruf wilayah depan masih hasil tebakan auto-'B' (tak satupun engine melihat huruf depan nyata),
+    # batasi confidence maks 0.78 agar tidak memicu kunci instan Frame-1 sebelum frame yang lebih jelas terbaca.
+    if final_formatted and winner_prefix_guessed:
+        best_conf = min(float(best_conf or 0.0), 0.78)
 
     ret_ens = {
         "final": final_formatted,
@@ -3991,8 +4032,12 @@ timestamp={self.first_good_ocr_time:.3f}""")
             confirmed = True
             reason = f"FAST_CONSECUTIVE_MATCH (streak={self.consecutive_count}, conf={best_conf:.2f})"
 
-        # 4. Consensus for lower-confidence degraded plates (3+ matching frames)
-        elif is_struct and has_any_suffix and best_count >= 3 and best_conf >= 0.45:
+        # 4. Consensus for lower-confidence degraded plates (3+ matching frames >= ANPR_TEMPORAL_CONSENSUS_MIN_CONF default 0.60)
+        try:
+            consensus_min_conf = float(os.environ.get("ANPR_TEMPORAL_CONSENSUS_MIN_CONF", "0.60"))
+        except (TypeError, ValueError):
+            consensus_min_conf = 0.60
+        if (not confirmed) and is_struct and has_any_suffix and best_count >= 3 and best_conf >= consensus_min_conf:
             confirmed = True
             reason = f"TEMPORAL_CONSENSUS (matches={best_count}, conf={best_conf:.2f})"
 
@@ -5274,6 +5319,14 @@ def _async_ocr_task(job_id, track_id, crop, crop_q, full_img, submit_time, frame
                     print(f"[STALE_RESULT_DISCARDED]\ngate={gate_id}\ntrack_id={track_id}\nframe_id={frame_id}\nreason=TRACK_INACTIVE_OR_LOCKED", flush=True)
                 return
             track_vtype = getattr(track, 'cached_vtype', None) or (track.frames[-1].get("vehicle_type") if getattr(track, 'frames', None) else None)
+            track_pbox = list(track.last_plate_bbox) if getattr(track, 'last_plate_bbox', None) else None
+
+        wider_crop = None
+        if track_pbox and full_img is not None and getattr(full_img, 'size', 0) > 0:
+            try:
+                wider_crop = crop_plate_with_padding(full_img, *track_pbox, pad_x_ratio=0.08, pad_y_ratio=0.02)
+            except Exception:
+                wider_crop = None
 
         # Simpan debug crop hanya jika diaktifkan via env ANPR_DEBUG_CROPS=1
         if SAVE_DEBUG_CROPS and crop is not None and getattr(crop, 'size', 0) > 0:
@@ -5288,7 +5341,8 @@ def _async_ocr_task(job_id, track_id, crop, crop_q, full_img, submit_time, frame
             crop,
             should_skip_fallbacks=lambda: _should_skip_ocr_fallbacks(track_id, crop_q, gate_id=gate_id),
             vehicle_type=track_vtype,
-            is_stream=True
+            is_stream=True,
+            wider_plate_crop=wider_crop
         )
         t_ocr_end = time.time()
         ocr_duration_ms = (t_ocr_end - t_ocr_start) * 1000.0
@@ -5455,6 +5509,21 @@ def generate_annotated_frame(img, detections, interest_area=None, frame_id=None,
         return None, None, None
 
 
+def _resolve_vehicle_type_for_box(raw_vtype, bx1, by1, bx2, by2, img_w, raw_motor_boxes=None):
+    """Koreksi misklasifikasi motor-sebagai-mobil berdasarkan rasio geometri tinggi/ramping atau tumpang-tindih deteksi motor."""
+    if raw_vtype != "car":
+        return raw_vtype
+    bw_v = max(1, bx2 - bx1)
+    bh_v = max(1, by2 - by1)
+    w_rat = bw_v / float(max(1, img_w))
+    aspect_hw = bh_v / float(bw_v)
+    if aspect_hw >= 1.45 and w_rat <= 0.24:
+        return "motorcycle"
+    if raw_motor_boxes and w_rat <= 0.28 and any(compute_iou([bx1, by1, bx2, by2], mb) >= 0.45 for mb in raw_motor_boxes):
+        return "motorcycle"
+    return raw_vtype
+
+
 def run_anpr(image_input, vehicle_conf=None, motorcycle_conf=None, plate_conf=None, single_vehicle_mode=True, is_stream=False, frame_id=None, capture_timestamp=None, allow_direct_plate_fallback=True, gate_id="IN", interest_area=None, confirmation_manager=None, deadline_ts=None):
     t_start = time.time()
     _dbg_timing = os.environ.get("ANPR_DEBUG_TIMING", "0") == "1"
@@ -5558,16 +5627,20 @@ def run_anpr(image_input, vehicle_conf=None, motorcycle_conf=None, plate_conf=No
     if SAVE_DEBUG_CROPS:
         print(f"[VEHICLE_INFER_END]\nframe_id={frame_id}\nduration_ms={t_yolo_duration_ms:.1f}\ninfer_ms={pure_infer_ms:.1f}\nlock_wait_ms={lock_wait_ms:.1f}", flush=True)
 
-    # 2. EKSTRAKSI KANDIDAT KENDARAAN (Adaptive Day/Night & Dark-Car Confidence)
+    # 2. EKSTRAKSI KANDIDAT KENDARAAN (Adaptive Day/Night & Dark-Car Confidence + Anti-Salah-Mobil untuk Motor)
     _t_sel0 = time.perf_counter() if _dbg_timing else 0.0
+    raw_motor_boxes = []
+    for box in vdet.boxes:
+        if map_vehicle_class_name(int(box.cls[0]), vehicle_model) == "motorcycle" and float(box.conf[0]) >= 0.22:
+            mx1, my1, mx2, my2 = map(int, box.xyxy[0].tolist())
+            raw_motor_boxes.append([mx1, my1, mx2, my2])
+
     candidates = []
     for box in vdet.boxes:
         v_cls = int(box.cls[0])
         v_conf = float(box.conf[0])
         track_id = int(box.id[0]) if (box.id is not None) else None
-        vehicle_type = map_vehicle_class_name(v_cls, vehicle_model)
-        is_existing_track = bool(track_id is not None and track_id in confirmation_manager.tracks)
-        threshold = VEHICLE_TRACK_CONTINUE_CONF if is_existing_track else (m_conf_thresh if vehicle_type == "motorcycle" else v_conf_thresh)
+        raw_vtype = map_vehicle_class_name(v_cls, vehicle_model)
         x1, y1, x2, y2 = map(int, box.xyxy[0].tolist())
         bw = max(0, x2 - x1)
         bh = max(0, y2 - y1)
@@ -5576,6 +5649,9 @@ def run_anpr(image_input, vehicle_conf=None, motorcycle_conf=None, plate_conf=No
         if bw < 40 or bh < 40 or (area / float(max(1, iw * ih))) < 0.015:
             continue
 
+        vehicle_type = _resolve_vehicle_type_for_box(raw_vtype, x1, y1, x2, y2, iw, raw_motor_boxes=raw_motor_boxes)
+        is_existing_track = bool(track_id is not None and track_id in confirmation_manager.tracks)
+        threshold = VEHICLE_TRACK_CONTINUE_CONF if is_existing_track else (m_conf_thresh if vehicle_type == "motorcycle" else v_conf_thresh)
         if v_conf < threshold:
             continue
 
