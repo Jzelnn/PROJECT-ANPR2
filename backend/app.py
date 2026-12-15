@@ -5318,7 +5318,11 @@ def _async_ocr_task(job_id, track_id, crop, crop_q, full_img, submit_time, frame
                 if is_verbose_log():
                     print(f"[STALE_RESULT_DISCARDED]\ngate={gate_id}\ntrack_id={track_id}\nframe_id={frame_id}\nreason=TRACK_INACTIVE_OR_LOCKED", flush=True)
                 return
-            track_vtype = getattr(track, 'cached_vtype', None) or (track.frames[-1].get("vehicle_type") if getattr(track, 'frames', None) else None)
+            track_vtype = (
+                getattr(track, 'cached_vtype', None)
+                or getattr(track, 'initial_vtype', None)
+                or (track.frames[-1].get("vehicle_type") if getattr(track, 'frames', None) else None)
+            )
             track_pbox = list(track.last_plate_bbox) if getattr(track, 'last_plate_bbox', None) else None
 
         wider_crop = None
@@ -5817,6 +5821,11 @@ def run_anpr(image_input, vehicle_conf=None, motorcycle_conf=None, plate_conf=No
             cand_track_id = tid
             existing_trk.vehicle_infer_ms = pure_infer_ms
             existing_trk.vehicle_lock_wait_ms = lock_wait_ms
+            existing_trk.initial_vtype = initial_vtype
+            if initial_vtype == "motorcycle":
+                existing_trk.cached_vtype = "motorcycle"
+                existing_trk.cached_body_style = "Motor"
+                existing_trk.cached_body_conf = round(float(v_conf or 0.85), 3)
             if is_verbose_log():
                 print(f"[PERF_VEHICLE] frame_id={frame_id} track_id={tid} veh_conf={v_conf:.3f} ({v_conf*100:.1f}%) duration_ms={t_yolo_duration_ms:.1f} infer_ms={pure_infer_ms:.1f} lock_wait_ms={lock_wait_ms:.1f}", flush=True)
 
