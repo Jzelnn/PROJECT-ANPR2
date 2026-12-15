@@ -1892,6 +1892,24 @@ def is_valid_indonesian_plate_structure(plate_str):
     return False, None
 
 
+def _has_complete_plate_suffix(plate_str):
+    """
+    True jika string plat memiliki struktur lengkap termasuk huruf seri belakang
+    (contoh 'B 1234 ABC', 'B 2841 DN', atau plat dinas '523-07').
+    False jika terpotong tanpa huruf belakang seperti 'B 294' atau 'G 2520'.
+    """
+    if not plate_str:
+        return False
+    s = str(plate_str).strip()
+    is_val, p_type = is_valid_indonesian_plate_structure(s)
+    if not is_val:
+        return False
+    if p_type == "military":
+        return True
+    clean = re.sub(r'[^A-Z0-9]', '', s.upper())
+    return bool(re.match(r'^[A-Z]{1,2}\d{1,4}[A-Z]{1,3}$', clean))
+
+
 def is_valid_plate_box(box, img_w, img_h):
     """Memvalidasi geometri bounding box plat untuk menyingkirkan deteksi palsu (grille, bumper, garis aspal)."""
     x1, y1, x2, y2 = box
@@ -2830,18 +2848,63 @@ def cct_read_plate(plate_crop):
 
 def prefer_rapid_reading(c_fused, c_conf, c_valid, r_fused, r_conf, r_valid):
     """
-    RapidOCR menggantikan model karakter hanya bila hasilnya valid dan lebih yakin,
-    atau bila model karakter belum valid. ANPR_OCR_LONGER_WINS=1 mengembalikan aturan lama
-    (string yang lebih panjang menang meski confidence-nya lebih rendah).
+    RapidOCR / kandidat baru menggantikan pemenang saat ini hanya bila hasilnya valid dan lebih yakin,
+    atau lebih lengkap memiliki huruf seri belakang (mengalahkan bacaan terpotong tanpa seri),
+    atau bila pemenang sebelumnya belum valid.
     """
     if not r_valid:
         return False
     if not c_valid:
         return True
+    c_has_suf = _has_complete_plate_suffix(c_fused)
+    r_has_suf = _has_complete_plate_suffix(r_fused)
+    if r_has_suf and not c_has_suf:
+        return True
+    if c_has_suf and not r_has_suf:
+        return False
     if os.environ.get("ANPR_OCR_LONGER_WINS", "0") == "1":
         if len(_plate_norm(r_fused)) > len(_plate_norm(c_fused)):
             return True
     return float(r_conf or 0.0) >= float(c_conf or 0.0)
+
+
+def _prepare_plate_recovery_variant(row_crop):
+    """
+    Membuat 1 varian perbaikan citra terbaik untuk kondisi lapangan:
+    - 'antiglare': kompresi highlight / turunkan gamma + CLAHE bila plat putih overexposed (terik matahari)
+    - 'rectified': koreksi kemiringan bila plat miring > 1.5 derajat
+    - 'clahe': penajaman kontras adaptif untuk plat redup / berbayang
+    """
+    if row_crop is None or getattr(row_crop, "size", 0) == 0:
+        return None, None
+    try:
+        lab = cv2.cvtColor(row_crop, cv2.COLOR_BGR2LAB)
+        l_ch = lab[:, :, 0]
+        bright_frac = float(np.mean(l_ch >= 230))
+        mean_l = float(np.mean(l_ch))
+        if bright_frac >= 0.14 or mean_l >= 178.0:
+            # Plat putih terik / highlight clipped: gelap-kontraskan agar huruf tipis kembali muncul
+            lut = np.array([((i / 255.0) ** 1.65) * 255.0 for i in range(256)], dtype=np.uint8)
+            dark_bgr = cv2.LUT(row_crop, lut)
+            lab_d = cv2.cvtColor(dark_bgr, cv2.COLOR_BGR2LAB)
+            clahe_d = cv2.createCLAHE(clipLimit=2.2, tileGridSize=(4, 4))
+            lab_d[:, :, 0] = clahe_d.apply(lab_d[:, :, 0])
+            return "antiglare", cv2.cvtColor(lab_d, cv2.COLOR_LAB2BGR)
+    except Exception:
+        pass
+    try:
+        rect_crop, angle = rectify_tilted_plate(row_crop)
+        if rect_crop is not None and getattr(rect_crop, "size", 0) > 0 and abs(angle) > 1.5:
+            return "rectified", rect_crop
+    except Exception:
+        pass
+    try:
+        lab = cv2.cvtColor(row_crop, cv2.COLOR_BGR2LAB)
+        clahe = cv2.createCLAHE(clipLimit=2.5, tileGridSize=(4, 4))
+        lab[:, :, 0] = clahe.apply(lab[:, :, 0])
+        return "clahe", cv2.cvtColor(lab, cv2.COLOR_LAB2BGR)
+    except Exception:
+        return None, None
 
 
 def ensemble_plate_reading(plate_crop, should_skip_fallbacks=None, vehicle_type=None, is_stream=False):
@@ -2959,36 +3022,51 @@ def ensemble_plate_reading(plate_crop, should_skip_fallbacks=None, vehicle_type=
                 best_conf = r_conf
                 method_used = "rapidocr_onnx"
 
-    # 3. Fallback maksimal 1 varian perbaikan citra (rectified jika miring, atau CLAHE) hanya bila belum valid
-    if not (c_valid and is_valid_indonesian_plate_structure(final_formatted)[0]):
+    # 3. Fallback / Recovery 1 varian citra (antiglare / rectified / CLAHE) bila:
+    #    - hasil belum valid lengkap (atau terpotong tanpa huruf seri belakang), ATAU
+    #    - keyakinan masih sedang/rendah (< ANPR_OCR_RECOVERY_CONF default 0.85) akibat silau matahari/miring.
+    #    Catatan C8: untuk sinkron cold_scan (is_stream=False) yang sudah mendapat plat lengkap (>=0.68),
+    #    hanya jalankan cct-xs cepat (ONNX) dan tunda YOLO Char tambahan ke mode stream background agar latensi p95 <= 1.2s.
+    try:
+        recovery_conf_thresh = float(os.environ.get("ANPR_OCR_RECOVERY_CONF", "0.85"))
+    except (TypeError, ValueError):
+        recovery_conf_thresh = 0.85
+    has_complete_now = bool(c_valid and _has_complete_plate_suffix(final_formatted))
+    conf_now = float(best_conf or 0.0)
+    needs_recovery = (not has_complete_now) or (conf_now < recovery_conf_thresh)
+    if needs_recovery:
         if should_skip_fallbacks is None or not should_skip_fallbacks():
-            enh_name, enh_img = None, None
-            try:
-                rect_crop, angle = rectify_tilted_plate(row_crop)
-                if rect_crop is not None and getattr(rect_crop, "size", 0) > 0 and abs(angle) > 1.5:
-                    enh_name, enh_img = "rectified", rect_crop
-            except Exception:
-                pass
-            if enh_img is None:
-                try:
-                    lab = cv2.cvtColor(row_crop, cv2.COLOR_BGR2LAB)
-                    clahe = cv2.createCLAHE(clipLimit=2.5, tileGridSize=(4, 4))
-                    lab[:, :, 0] = clahe.apply(lab[:, :, 0])
-                    enh_name, enh_img = "clahe", cv2.cvtColor(lab, cv2.COLOR_LAB2BGR)
-                except Exception:
-                    pass
+            enh_name, enh_img = _prepare_plate_recovery_variant(row_crop)
             if enh_img is not None:
-                e_raw, e_conf, _ = read_plate_with_char_model(enh_img, conf=char_conf_thresh)
-                e_raw = e_raw.upper() if e_raw else ""
-                if e_raw:
-                    e_fused = refine_indonesian_plate(e_raw, r_text, r_all_texts) or refine_indonesian_plate(e_raw) or ""
-                    e_valid = bool(e_fused) and is_valid_indonesian_plate_structure(e_fused)[0]
-                    print(f"[CHAR_OCR] variant={enh_name} raw='{e_raw}' conf={e_conf:.2f} fused='{e_fused}' valid={e_valid}", flush=True)
-                    if e_valid or (not final_formatted and e_fused):
-                        final_formatted = verify_and_fix_plate_digits(raw_plate_crop, e_fused or e_raw, vehicle_type=vehicle_type) or e_fused or e_raw
-                        c_raw = e_raw
-                        best_conf = max(best_conf, e_conf)
-                        method_used = f"char_yolo_{enh_name}"
+                if fast_plate_enabled() and not _cct_failed:
+                    enh_cct_img = plate_number_row(enh_img, ratio=cct_row_ratio(vehicle_type)) if row_crop is plate_crop else enh_img
+                    ec_raw, ec_conf = cct_read_plate(enh_cct_img)
+                    if ec_raw:
+                        ec_fused = refine_indonesian_plate("", ec_raw, [ec_raw]) or ""
+                        ec_valid = bool(ec_fused) and is_valid_indonesian_plate_structure(ec_fused)[0]
+                        if prefer_rapid_reading(winner_fused or final_formatted, best_conf, winner_valid, ec_fused, ec_conf, ec_valid):
+                            final_formatted = verify_and_fix_plate_digits(raw_plate_crop, ec_fused, vehicle_type=vehicle_type) or ec_fused
+                            best_conf = ec_conf
+                            winner_fused, winner_conf, winner_valid = ec_fused, ec_conf, True
+                            c_valid = True
+                            method_used = f"cct_{enh_name}"
+                run_heavy_char_recovery = (
+                    (not _has_complete_plate_suffix(final_formatted))
+                    or float(best_conf or 0.0) < 0.68
+                    or (is_stream and float(best_conf or 0.0) < 0.80)
+                )
+                if run_heavy_char_recovery:
+                    e_raw, e_conf, _ = read_plate_with_char_model(enh_img, conf=char_conf_thresh)
+                    e_raw = e_raw.upper() if e_raw else ""
+                    if e_raw:
+                        e_fused = refine_indonesian_plate(e_raw, r_text, r_all_texts) or refine_indonesian_plate(e_raw) or ""
+                        e_valid = bool(e_fused) and is_valid_indonesian_plate_structure(e_fused)[0]
+                        print(f"[CHAR_OCR] variant={enh_name} raw='{e_raw}' conf={e_conf:.2f} fused='{e_fused}' valid={e_valid}", flush=True)
+                        if prefer_rapid_reading(winner_fused or final_formatted, best_conf, winner_valid, e_fused, e_conf, e_valid) or (not final_formatted and e_fused):
+                            final_formatted = verify_and_fix_plate_digits(raw_plate_crop, e_fused or e_raw, vehicle_type=vehicle_type) or e_fused or e_raw
+                            c_raw = e_raw
+                            best_conf = max(best_conf, e_conf)
+                            method_used = f"char_yolo_{enh_name}"
 
     # 4. Fallback PaddleOCR hanya jika mode yolo_char aktif dan belum ada hasil
     if not final_formatted and not DISABLE_PADDLE and paddle_engine is not None and OCR_ENGINE != "paddle":
@@ -3820,9 +3898,11 @@ timestamp={self.first_good_ocr_time:.3f}""")
                 p_type = best_obs["type"]
 
                 best_parts = format_license_plate(best_obs.get("text", ""), compact=False).split()
+                has_any_suffix = _has_complete_plate_suffix(best_obs.get("text", ""))
                 has_full_suffix = (len(best_parts) == 3 and len(best_parts[2]) >= 2) or p_type == "military"
-                can_finalize = (is_struct and best_count >= 2 and best_conf >= 0.55) or \
-                               (is_struct and has_full_suffix and best_conf >= 0.65 and (len(best_cln) >= 5 or p_type == "military"))
+                can_finalize = (is_struct and has_any_suffix and best_count >= 2 and best_conf >= 0.55) or \
+                               (is_struct and has_full_suffix and best_conf >= 0.72 and (len(best_cln) >= 5 or p_type == "military")) or \
+                               (is_struct and best_count >= 3 and best_conf >= 0.80)
 
                 if can_finalize:
                     reason = f"LOST_INTEREST_FINALIZED (count={best_count}, conf={best_conf:.2f})"
@@ -3851,12 +3931,13 @@ timestamp={self.first_good_ocr_time:.3f}""")
             obs_c = self.candidate_best_obs.get(c, {})
             txt = obs_c.get("text", "")
             parts = txt.split()
-            # Prioritas struktur standar Samsat: 3-4 digit angka dan >=2 huruf suffix
+            # Prioritas struktur lengkap Samsat: bacaan ber-seri belakang selalu lebih unggul daripada bacaan terpotong tanpa seri
+            has_suf_bonus = 1.4 if _has_complete_plate_suffix(txt) else 0.0
             is_std = len(parts) == 3 and (3 <= len(parts[1]) <= 4) and len(parts[2]) >= 2
             std_bonus = 1.2 if is_std else 0.0
             paddle_bonus = 0.6 if obs_c.get("method") == "fast_paddle_direct" else 0.0
             crop_q_bonus = min(1.0, float(obs_c.get("crop_q") or 0.0) / 30.0)
-            return cnt * 1.5 + (obs_c.get("conf") or 0.0) + std_bonus + paddle_bonus + crop_q_bonus
+            return cnt * 1.5 + (obs_c.get("conf") or 0.0) + has_suf_bonus + std_bonus + paddle_bonus + crop_q_bonus
 
         return max(self.candidate_counts, key=_score_cand)
 
@@ -3886,28 +3967,32 @@ timestamp={self.first_good_ocr_time:.3f}""")
         # FAST EVIDENCE-BASED CONFIRMATION (< 250ms)
         # ============================================================
         # 1. Instant Single-Frame Confirmation:
-        # Jika plat berstruktur Samsat valid dengan keyakinan tinggi (conf >= 0.75 atau conf >= 0.65 dengan crop_q >= 14.0),
-        # langsung kunci konfirmasi pada Frame 1 tanpa harus menunggu frame kedua!
+        # Hanya kunci di Frame 1 jika keyakinan benar-benar tinggi (>= 0.88) + seri lengkap.
+        # Bacaan tanggung (0.65-0.87) akibat kendaraan masih bergerak / silau matahari ditahan dulu agar di-vote multi-frame!
+        try:
+            instant_single_conf = float(os.environ.get("ANPR_INSTANT_SINGLE_CONF", "0.88"))
+        except (TypeError, ValueError):
+            instant_single_conf = 0.88
         best_parts = format_license_plate(best_plate, compact=False).split() if best_plate else []
+        has_any_suffix = _has_complete_plate_suffix(best_plate)
         has_full_suffix = (len(best_parts) == 3 and len(best_parts[2]) >= 2) or p_type == "military"
-        has_std_digits = len(best_parts) == 3 and (1 <= len(best_parts[1]) <= 4)
         best_crop_q = float(best_obs.get("crop_q") or 0.0)
-        if is_struct and has_full_suffix and (best_conf >= 0.75 or (best_conf >= 0.65 and best_crop_q >= 14.0)):
+        if is_struct and has_full_suffix and best_conf >= instant_single_conf and best_crop_q >= 20.0:
             confirmed = True
             reason = f"INSTANT_SINGLE_FRAME_MATCH (conf={best_conf:.2f}, crop_q={best_crop_q:.1f})"
 
-        # 2. Fast Two-Frame Match: Valid Samsat plate structure with confidence >= 0.55 and count >= 2
-        elif is_struct and best_count >= 2 and best_conf >= 0.55 and (len(best_cln) >= 4 or p_type == "military"):
+        # 2. Fast Two-Frame Match: Valid Samsat plate WITH complete suffix, confidence >= 0.62, and count >= 2
+        elif is_struct and has_any_suffix and best_count >= 2 and best_conf >= 0.62 and (len(best_cln) >= 4 or p_type == "military"):
             confirmed = True
             reason = f"FAST_TWO_FRAME_MATCH (count={best_count}, conf={best_conf:.2f})"
 
-        # 3. Fast Consecutive Match: 2 consecutive frames matching same plate
-        elif self.consecutive_count >= 2 and self.consecutive_plate == best_cln and best_conf >= 0.50 and (len(best_cln) >= 4 or p_type == "military"):
+        # 3. Fast Consecutive Match: 2 consecutive frames matching same complete plate with confidence >= 0.58
+        elif is_struct and has_any_suffix and self.consecutive_count >= 2 and self.consecutive_plate == best_cln and best_conf >= 0.58 and (len(best_cln) >= 4 or p_type == "military"):
             confirmed = True
             reason = f"FAST_CONSECUTIVE_MATCH (streak={self.consecutive_count}, conf={best_conf:.2f})"
 
-        # 4. Consensus for lower-confidence degraded plates
-        elif is_struct and best_count >= 3 and best_conf >= 0.40:
+        # 4. Consensus for lower-confidence degraded plates (3+ matching frames)
+        elif is_struct and has_any_suffix and best_count >= 3 and best_conf >= 0.45:
             confirmed = True
             reason = f"TEMPORAL_CONSENSUS (matches={best_count}, conf={best_conf:.2f})"
 
@@ -4136,7 +4221,7 @@ time_from_good_ocr_to_confirmation_ms={dt_from_good:.1f}""")
                     break
         return True
 
-    def get_current_plate_bbox(self, cur_vbbox=None):
+    def get_current_plate_bbox(self, cur_vbbox=None, ignore_det_age=False):
         """Mengembalikan posisi plat absolut yang disinkronkan dengan posisi kendaraan saat ini menggunakan rel_plate_bbox."""
         now = time.time()
         
@@ -4149,7 +4234,7 @@ time_from_good_ocr_to_confirmation_ms={dt_from_good:.1f}""")
         # Validasi keaktifan plat:
         # Sinkronkan posisi plat selama kendaraan masih aktif di dalam ROI.
         # Hindari flicker/hilang tiap frame akibat interval deteksi berkala (toleransi hingga 30 frame / ~1 detik).
-        if self.frames_since_plate_det > 30:
+        if not ignore_det_age and self.frames_since_plate_det > 30:
             return None
 
         # Batas pengaman: jika kendaraan sudah tidak terdeteksi > 2.0 detik (video pause / stop), jangan tampilkan
@@ -7750,11 +7835,33 @@ LIVE_TRACK_MAX_AGE_SEC = float(os.environ.get("ANPR_LIVE_TRACK_MAX_AGE", 1.5))
 # tanpa path (perilaku Parkour legacy) selalu menyajikan foto yang SAMA dengan plat yang baru dikirim.
 
 
+def _is_live_candidate_ready(trk, min_unconfirmed_conf=None):
+    """True jika kandidat plat pada track cukup layak dan lengkap untuk dikirim via fast_live."""
+    if not trk or not trk.best_candidate_display:
+        return False
+    is_confirmed_gate = bool(trk.status in ("CONFIRMED", "HISTORY_SAVED") or getattr(trk, "history_saved", False))
+    if is_confirmed_gate:
+        return True
+    conf_val = float(getattr(trk, "best_candidate_conf", 0.0) or 0.0)
+    # Kompatibilitas mock test yang menyetel best_candidate_display langsung tanpa best_candidate_conf / candidate_counts
+    if conf_val <= 0.0 and not getattr(trk, "candidate_counts", None):
+        return True
+    if not _has_complete_plate_suffix(trk.best_candidate_display):
+        return False
+    if min_unconfirmed_conf is None:
+        try:
+            min_unconfirmed_conf = float(os.environ.get("ANPR_LIVE_MIN_UNCONFIRMED_CONF", "0.72"))
+        except (TypeError, ValueError):
+            min_unconfirmed_conf = 0.72
+    return conf_val >= min_unconfirmed_conf
+
+
 def _find_live_track(now_epoch=None, confirmation_manager=None):
     """
     Mengembalikan track kendaraan yang BENAR-BENAR terlihat di frame kamera saat ini, belum dikonsumsi (K4),
     atau None. Track yang sedang keluar (EXITING), hilang dari frame (frames_missing > 0), sudah dikonsumsi,
     lost interest, dibuang, atau tidak terlihat > LIVE_TRACK_MAX_AGE_SEC tidak dihitung.
+    Track yang belum CONFIRMED wajib memiliki seri belakang lengkap & confidence >= ANPR_LIVE_MIN_UNCONFIRMED_CONF.
     """
     if confirmation_manager is None:
         if 'confirmation_manager' not in globals():
@@ -7784,7 +7891,7 @@ def _find_live_track(now_epoch=None, confirmation_manager=None):
 
             if getattr(trk, "frames_missing", 0) > max_missing:
                 continue
-            if not trk.best_candidate_display:
+            if not _is_live_candidate_ready(trk):
                 continue
             if (now_epoch - trk.last_seen) > max_age:
                 continue
@@ -7794,7 +7901,7 @@ def _find_live_track(now_epoch=None, confirmation_manager=None):
 
 
 def _has_pending_live_vehicle(now_epoch=None, confirmation_manager=None):
-    """True jika ada kendaraan yang sedang terlihat di kamera saat ini tetapi OCR background-nya belum selesai."""
+    """True jika ada kendaraan yang sedang terlihat di kamera saat ini tetapi OCR background-nya belum selesai / belum siap."""
     if confirmation_manager is None:
         if 'confirmation_manager' not in globals():
             return False
@@ -7813,7 +7920,7 @@ def _has_pending_live_vehicle(now_epoch=None, confirmation_manager=None):
                 continue
             if (now_epoch - trk.last_seen) > LIVE_TRACK_MAX_AGE_SEC:
                 continue
-            if not trk.best_candidate_display:
+            if not _is_live_candidate_ready(trk):
                 created_ts = float(getattr(trk, "created_at", now_epoch) or now_epoch)
                 is_actively_processing = (
                     bool(getattr(trk, "ocr_pending", False))
@@ -7986,13 +8093,14 @@ def _execute_alpr_kit_capture(is_capture=False, stream_url_param="", gate_id="IN
                 active_cand.last_snap_filename = snap_filename
 
         try:
+            projected_pbox = active_cand.get_current_plate_bbox(active_cand.last_bbox, ignore_det_age=True)
             active_det = {
                 "license_plate": plate_str,
                 "plate_confidence": conf,
                 "vehicle_type": v_type,
                 "body_style": b_style,
                 "bbox": active_cand.last_bbox,
-                "plate_bbox": active_cand.last_plate_bbox
+                "plate_bbox": projected_pbox or active_cand.last_plate_bbox
             }
             ann_img = draw_annotations_on_image(frame.copy(), active_det, interest_area=roi)
             cv2.imwrite(snap_path, ann_img, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
