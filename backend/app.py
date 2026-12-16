@@ -719,7 +719,31 @@ LAST_RECORDED_TRACK_IDS = {}  # {track_id: {"time": float, "rec": dict}}
 GATE_COOLDOWN_SEC = 15.0
 
 
-def draw_annotations_on_image(img, detections, interest_area=None):
+def _stamp_image_timestamp(img, gate_id="", now_ts=None):
+    """Menempelkan stempel tanggal & jam lokal di pojok kanan atas tanpa mengganggu area deteksi."""
+    if img is None or getattr(img, "size", 0) == 0:
+        return img
+    ih, iw = img.shape[:2]
+    if ih < 40 or iw < 160:
+        return img
+    ts_epoch = float(now_ts) if now_ts else time.time()
+    dt_str = datetime.datetime.fromtimestamp(ts_epoch).strftime("%Y-%m-%d %H:%M:%S")
+    label = f"{gate_id}  {dt_str}" if gate_id else dt_str
+    font = cv2.FONT_HERSHEY_SIMPLEX
+    scale = 0.55 if iw >= 960 else 0.42
+    thick = 2 if iw >= 960 else 1
+    (tw, th), _ = cv2.getTextSize(label, font, scale, thick)
+    pad_x, pad_y = 8, 5
+    x2 = iw - 10
+    x1 = max(4, x2 - tw - pad_x * 2)
+    y1 = 10
+    y2 = min(ih - 2, y1 + th + pad_y * 2)
+    cv2.rectangle(img, (x1, y1), (x2, y2), (0, 0, 0), -1)
+    cv2.putText(img, label, (x1 + pad_x, y2 - pad_y), font, scale, (255, 255, 255), thick)
+    return img
+
+
+def draw_annotations_on_image(img, detections, interest_area=None, stamp_time=True, gate_id="", now_ts=None):
     """
     Menggambar visualisasi bounding box kendaraan, plat nomor, label OCR, dan ROI
     ke dalam frame citra.
@@ -829,6 +853,9 @@ def draw_annotations_on_image(img, detections, interest_area=None):
             cv2.rectangle(annotated, (px1, plbl_y1), (px1 + ptw + 8, plbl_y1 + pth + 6), p_color, -1)
             cv2.putText(annotated, p_label, (px1 + 4, plbl_y1 + pth + 2),
                         cv2.FONT_HERSHEY_SIMPLEX, 0.6, (0, 0, 0), 2)
+
+    if stamp_time and os.environ.get("ANPR_STAMP_RESULT_TIME", "1") != "0":
+        _stamp_image_timestamp(annotated, gate_id=gate_id, now_ts=now_ts)
 
     return annotated
 
@@ -1908,6 +1935,25 @@ def _has_complete_plate_suffix(plate_str):
         return True
     clean = re.sub(r'[^A-Z0-9]', '', s.upper())
     return bool(re.match(r'^[A-Z]{1,2}\d{1,4}[A-Z]{1,3}$', clean))
+
+
+def _extract_plate_digits(plate_str):
+    """Mengambil blok angka utama nomor polisi untuk membedakan kendaraan berbeda pada antrean rapat."""
+    cln = re.sub(r'[^A-Z0-9]', '', str(plate_str or '').upper())
+    m = re.match(r'^[A-Z]{1,2}(\d{1,4})[A-Z]{0,3}$', cln)
+    return m.group(1) if m else "".join(ch for ch in cln if ch.isdigit())
+
+
+def _is_clearly_different_plate_number(old_plate, new_plate):
+    """True jika nomor angka utama dua plat berbeda jauh (>= 2 digit berbeda), bukan sekadar typo 1 huruf/angka."""
+    d1 = _extract_plate_digits(old_plate)
+    d2 = _extract_plate_digits(new_plate)
+    if not d1 or not d2 or d1 == d2:
+        return False
+    if len(d1) != len(d2):
+        return True
+    matches = sum(1 for a, b in zip(d1, d2) if a == b)
+    return matches <= max(1, len(d1) - 2)
 
 
 def is_valid_plate_box(box, img_w, img_h):
@@ -3614,6 +3660,9 @@ class VehicleTrack:
         self.consecutive_plate = ""
         self.consecutive_count = 0
         self.valid_plate_observations = deque(maxlen=15)
+        self.last_served_time = 0.0
+        self.last_served_plate = ""
+        self.last_served_bbox = None
 
         if initial_det:
             self.add_frame(initial_det)
@@ -3683,6 +3732,9 @@ class VehicleTrack:
             p_clean = re.sub(r'[^A-Z0-9]', '', p_text.upper()) if p_text else ""
 
             if is_struct and p_conf >= 0.50:
+                if self._should_reset_stale_candidate(p_clean, p_conf, is_struct, p_text, now=self.last_seen):
+                    self._reset_candidates_for_new_vehicle(p_clean, reason="tailgate_frame")
+
                 if self.first_good_ocr_time is None:
                     self.first_good_ocr_time = now
                     self.first_good_ocr_text = p_text
@@ -3792,29 +3844,76 @@ timestamp={self.first_good_ocr_time:.3f}""")
             snap.update(extra)
         return snap
 
+    def _should_reset_stale_candidate(self, new_clean, new_conf, is_struct, raw_text, now=None):
+        """
+        True jika track yang belum CONFIRMED mendapat plat kendaraan baru (nomor angka jauh berbeda)
+        sementara kandidat lama sudah pernah disajikan /get_plate >= 3 detik lalu atau basi > 4.5 detik.
+        """
+        if self.status in ("CONFIRMED", "HISTORY_SAVED") or self.history_saved or self.is_locked:
+            return False
+        if not self.best_candidate or not is_struct or not new_clean:
+            return False
+        if float(new_conf or 0.0) < 0.58 or not _has_complete_plate_suffix(raw_text):
+            return False
+        if not _is_clearly_different_plate_number(self.best_candidate, new_clean):
+            return False
+        now = time.time() if now is None else now
+        served_elapsed = (now - self.last_served_time) if self.last_served_time > 0 else 0.0
+        prev_obs = self.candidate_best_obs.get(self.best_candidate) or {}
+        prev_age = (now - float(prev_obs.get("time", now))) if prev_obs else 0.0
+        return (self.last_served_time > 0 and served_elapsed >= 3.0) or prev_age > 4.5
+
+    def _reset_candidates_for_new_vehicle(self, new_clean="", reason=""):
+        old_cln = self.best_candidate
+        self.candidate_counts.clear()
+        self.candidate_scores.clear()
+        self.candidate_best_obs.clear()
+        self.valid_plate_observations.clear()
+        self.best_candidate = None
+        self.best_candidate_display = None
+        self.best_candidate_conf = 0.0
+        self.best_crop_quality = -1.0
+        self.consecutive_plate = ""
+        self.consecutive_count = 0
+        self.first_good_ocr_time = None
+        self.first_good_ocr_text = None
+        self.first_good_ocr_conf = 0.0
+        self.cached_vtype = None
+        self.cached_body_style = None
+        self.cached_body_conf = 0.0
+        print(
+            f"[TRACK_CANDIDATE_RESET] track={self.track_id} old={old_cln} -> new={new_clean} reason={reason}",
+            flush=True,
+        )
+
     def add_ocr_result(self, job_id, text, conf, crop_q, ocr_method="ensemble"):
         """
         Mengevaluasi hasil OCR asinkron dan memperbarui tracking kandidat plat nomor.
         Menolak hasil OCR yang usang / job lama yang selesai lebih lambat dari job yang lebih baik.
         """
         now = time.time()
+        is_struct, p_type = is_valid_indonesian_plate_structure(text)
+        p_clean = re.sub(r'[^A-Z0-9]', '', text.upper()) if text else ""
+        reset_stale_tailgate = self._should_reset_stale_candidate(p_clean, conf, is_struct, text, now=now)
+
         is_stale_job = job_id < self.last_processed_ocr_job_id
         is_clearly_better = (crop_q > self.best_crop_quality * 1.20) or (
             conf > (self.best_candidate_conf or 0.0) + 0.10
         )
-        if is_stale_job and not is_clearly_better:
+        if is_stale_job and not is_clearly_better and not reset_stale_tailgate:
             print(f"[OCR REJECT] Stale job {job_id} < {self.last_processed_ocr_job_id} for track {self.track_id}")
             return None
 
-        is_struct, p_type = is_valid_indonesian_plate_structure(text)
-        p_clean = re.sub(r'[^A-Z0-9]', '', text.upper()) if text else ""
+        if reset_stale_tailgate:
+            self._reset_candidates_for_new_vehicle(p_clean, reason="tailgate_async_ocr")
+
         is_corroborating = bool(
             is_struct and p_clean and conf >= 0.40 and (
                 p_clean == self.best_candidate or p_clean in self.candidate_counts
             )
         )
 
-        if not is_corroborating and self.best_candidate_conf and conf < (self.best_candidate_conf - 0.08) and crop_q < self.best_crop_quality:
+        if not reset_stale_tailgate and not is_corroborating and self.best_candidate_conf and conf < (self.best_candidate_conf - 0.08) and crop_q < self.best_crop_quality:
             print(f"[OCR REJECT] Weaker result conf={conf:.2f} < best={self.best_candidate_conf:.2f} for track {self.track_id}")
             self.last_processed_ocr_job_id = max(self.last_processed_ocr_job_id, job_id)
             return {
@@ -8056,6 +8155,34 @@ def _remember_alpr_response_image(path, gate_id=None):
         GATES[gate_id].last_alpr_response_image["path"] = path or ""
 
 
+def _save_alpr_snapshot(snap_path, frame, det, roi, is_capture, gate_id="", now_epoch=None):
+    """
+    Menyimpan foto snapshot transaksi Parkour:
+    - GET /capture_image (is_capture=True) -> foto CCTV polos tanpa kotak ANPR.
+    - GET /get_plate (is_capture=False)    -> foto hasil deteksi ANPR + stempel tanggal & jam.
+    """
+    try:
+        capture_raw_only = os.environ.get("ANPR_CAPTURE_RAW", "1") != "0"
+        if is_capture and capture_raw_only:
+            out_img = frame.copy()
+            if os.environ.get("ANPR_CAPTURE_STAMP_TIME", "0") == "1":
+                _stamp_image_timestamp(out_img, gate_id=gate_id, now_ts=now_epoch)
+            cv2.imwrite(snap_path, out_img, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+        else:
+            ann_img = draw_annotations_on_image(
+                frame.copy(), det if det is not None else [], interest_area=roi,
+                stamp_time=True, gate_id=gate_id, now_ts=now_epoch
+            )
+            cv2.imwrite(snap_path, ann_img, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+            if not is_capture:
+                cv2.imwrite(os.path.join(CAPTURES_DIR, f"latest_result_{gate_id}.jpg"), ann_img, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+    except Exception:
+        try:
+            cv2.imwrite(snap_path, frame, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+        except Exception:
+            pass
+
+
 def stream_empty_fast(gate_id, csm, now_epoch, now_str, t_req_start=None, is_capture=False, gate_ctx=None, last_response_image=None):
     """Mengembalikan respon kosong cepat envelope ALPR 2.9 dengan snapshot disimpan di buffer in-memory TTL."""
     if t_req_start is None:
@@ -8193,25 +8320,21 @@ def _execute_alpr_kit_capture(is_capture=False, stream_url_param="", gate_id="IN
         if cm:
             with cm.lock:
                 active_cand.last_snap_filename = snap_filename
+                if not is_capture:
+                    active_cand.last_served_time = time.time()
+                    active_cand.last_served_plate = plate_str
+                    active_cand.last_served_bbox = list(active_cand.last_bbox) if active_cand.last_bbox else None
 
-        try:
-            projected_pbox = active_cand.get_current_plate_bbox(active_cand.last_bbox, ignore_det_age=True)
-            active_det = {
-                "license_plate": plate_str,
-                "plate_confidence": conf,
-                "vehicle_type": v_type,
-                "body_style": b_style,
-                "bbox": active_cand.last_bbox,
-                "plate_bbox": projected_pbox or active_cand.last_plate_bbox
-            }
-            ann_img = draw_annotations_on_image(frame.copy(), active_det, interest_area=roi)
-            cv2.imwrite(snap_path, ann_img, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
-            cv2.imwrite(os.path.join(CAPTURES_DIR, f"latest_result_{gate_id}.jpg"), ann_img, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
-        except Exception:
-            try:
-                cv2.imwrite(snap_path, frame, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
-            except Exception:
-                pass
+        projected_pbox = active_cand.get_current_plate_bbox(active_cand.last_bbox, ignore_det_age=True)
+        active_det = {
+            "license_plate": plate_str,
+            "plate_confidence": conf,
+            "vehicle_type": v_type,
+            "body_style": b_style,
+            "bbox": active_cand.last_bbox,
+            "plate_bbox": projected_pbox or active_cand.last_plate_bbox
+        }
+        _save_alpr_snapshot(snap_path, frame, active_det, roi, is_capture, gate_id=gate_id, now_epoch=now_epoch)
 
         dur_live_ms = max(1, int(round((time.time() - t_req_start) * 1000)))
         print(f"[PARKOUR_RES_SOURCE] gate={gate_id} source={res_source} dur_ms={dur_live_ms}", flush=True)
@@ -8324,11 +8447,7 @@ def _execute_alpr_kit_capture(is_capture=False, stream_url_param="", gate_id="IN
                         safe_p = re.sub(r'[^A-Za-z0-9]', '', p_txt)
                         snap_filename = f"ALPR_{gate_id}_{now_str}_{safe_p}.jpg"
                         snap_path = os.path.join(CAPTURES_DIR, snap_filename)
-                        try:
-                            ann_img = draw_annotations_on_image(frame.copy(), p_det, interest_area=roi)
-                            cv2.imwrite(snap_path, ann_img, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
-                        except Exception:
-                            cv2.imwrite(snap_path, frame, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
+                        _save_alpr_snapshot(snap_path, frame, p_det, roi, is_capture, gate_id=gate_id, now_epoch=now_epoch)
 
                         dur_scan_ms = max(5, int((time.time() - t_req_start) * 1000))
                         print(f"[PARKOUR_RES_SOURCE] gate={gate_id} source=fresh_frame_scan plate={p_txt} dur_ms={dur_scan_ms}", flush=True)
@@ -8407,12 +8526,7 @@ def _execute_alpr_kit_capture(is_capture=False, stream_url_param="", gate_id="IN
     safe_p = re.sub(r'[^A-Za-z0-9]', '', plate_text) if plate_text else "NONE"
     snap_filename = f"ALPR_{gate_id}_{now_str}_{safe_p}.jpg"
     snap_path = os.path.join(CAPTURES_DIR, snap_filename)
-    try:
-        ann_img = draw_annotations_on_image(frame.copy(), primary_det, interest_area=roi) if primary_det else frame
-        cv2.imwrite(snap_path, ann_img, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
-        cv2.imwrite(os.path.join(CAPTURES_DIR, f"latest_result_{gate_id}.jpg"), ann_img, [int(cv2.IMWRITE_JPEG_QUALITY), 85])
-    except Exception:
-        pass
+    _save_alpr_snapshot(snap_path, frame, primary_det or None, roi, is_capture, gate_id=gate_id, now_epoch=now_epoch)
 
     if os.environ.get("ANPR_DEBUG_AUDIT") == "1":
         dur_ms = int(ai_total_sec * 1000)
